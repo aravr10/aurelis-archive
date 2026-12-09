@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#10141d">
+    <title>Aurelis Archive</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Sora:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/style.css">
+  </head>
+  <body>
+    <div id="auth-screen" class="auth-screen hidden">
+      <section class="auth-brand">
+        <div class="brand-mark">A<span>·</span></div>
+        <h1>A little space for<br>everything you love.</h1>
+        <p>Your personal record of stories watched, read, and remembered.</p>
+        <div class="auth-art"><span>✦</span><span>夜に読む</span><span>chapter 018</span></div>
+      </section>
+      <section class="auth-panel">
+        <div class="auth-form-wrap">
+          <p class="eyebrow">YOUR PRIVATE LIBRARY</p>
+          <h2 id="auth-title">Welcome back</h2>
+          <p id="auth-caption" class="muted">Pick up where your last story left off.</p>
+          <form id="auth-form">
+            <label>Username<input id="auth-user" autocomplete="username" minlength="3" required placeholder="yourname"></label>
+            <label>Password<input id="auth-pass" type="password" autocomplete="current-password" minlength="10" required placeholder="At least 10 characters"></label>
+            <button id="auth-submit" class="btn btn-primary full">Sign in</button>
+            <p id="auth-error" class="form-error"></p>
+          </form>
+          <button id="auth-switch" class="text-button">New here? Create an account</button>
+        </div>
+        <p class="auth-foot">Your library stays on this device.</p>
+      </section>
+    </div>
+
+    <div id="app" class="app hidden">
+      <aside class="sidebar">
+        <a class="brand" href="#dashboard">
+          <span class="brand-mark">A<span>·</span></span>
+          <span>Aurelis Archive<small>your story archive</small></span>
+        </a>
+        <button class="add-button" id="add-open"><span>＋</span> Add a title <kbd>N</kbd></button>
+        <nav id="navigation">
+          <p class="nav-label">YOUR SPACE</p>
+          <button data-view="dashboard" class="nav-item active"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/></svg></span><b>Overview</b></button>
+          <button data-view="library" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/></svg></span><b>My library</b><i id="library-count">0</i></button>
+          <button data-view="anime" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/></svg></span><b>Anime</b></button>
+          <button data-view="manhwa" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 4v16M12 8h5M12 12h5M12 16h5"/></svg></span><b>Manhwa</b></button>
+          <p class="nav-label nav-spaced">YOUR JOURNEY</p>
+          <button data-view="current" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><b>In progress</b></button>
+          <button data-view="completed" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg></span><b>Completed</b></button>
+          <button data-view="planning" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5h16M6 5v15l6-4 6 4V5"/></svg></span><b>Want to explore</b></button>
+          <button data-random class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m12 2 2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z"/></svg></span><b>Surprise me</b></button>
+          <button data-view="favorites" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20.8 8.8c0 5-8.8 11-8.8 11s-8.8-6-8.8-11a4.5 4.5 0 0 1 8.8-1 4.5 4.5 0 0 1 8.8 1Z"/></svg></span><b>Favorites</b></button>
+          <button data-view="collections" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><rect x="13" y="13" width="7" height="7" rx="1"/></svg></span><b>Collections</b></button>
+          <button data-view="statistics" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 19V5m0 14h16M8 16v-5m4 5V7m4 9v-8"/></svg></span><b>Statistics</b></button>
+        </nav>
+        <div class="sidebar-bottom">
+          <div class="profile-mini">
+            <div id="avatar-mini" class="avatar">M</div>
+            <div><strong id="profile-name">My library</strong><small>Personal archive</small></div>
+            <button id="settings-open" aria-label="Profile settings">•••</button>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <div class="crumb"><span>My space</span><b>/</b><strong id="view-label">Overview</strong></div>
+          <div class="top-actions">
+            <label class="searchbox"><span aria-hidden="true">⌕</span><input id="global-search" aria-label="Search your library" placeholder="Search your library"><kbd>/</kbd></label>
+            <button class="avatar avatar-top" id="settings-open-top" aria-label="Profile settings">M</button>
+          </div>
+        </header>
+        <div id="content" class="content"></div>
+      </main>
+    </div>
+
+    <dialog id="title-dialog" class="modal title-modal">
+      <form method="dialog" class="modal-head">
+        <div><p class="eyebrow">YOUR PERSONAL ARCHIVE</p><h2 id="modal-title">Add a title</h2></div>
+        <button class="icon-button" value="cancel" aria-label="Close">×</button>
+      </form>
+      <div class="modal-body">
+        <div class="lookup"><label class="input-label">Find a title<input id="title-query" placeholder="Search AniList for a title…"></label><button class="btn btn-subtle" id="manual-entry">Add manually</button></div>
+        <p class="hint">Search matches include covers and details. You can edit everything before saving.</p>
+        <div id="search-results" class="search-results"></div>
+        <div id="editor" class="editor hidden"></div>
+      </div>
+    </dialog>
+
+    <dialog id="profile-dialog" class="modal small-modal">
+      <form method="dialog" class="modal-head">
+        <div><p class="eyebrow">YOUR ACCOUNT</p><h2>Profile & data</h2></div>
+        <button class="icon-button" value="cancel">×</button>
+      </form>
+      <div class="modal-body">
+        <form id="profile-form" class="stack-form">
+          <label>Username<input id="profile-username" required></label>
+          <label>Profile image URL<input id="profile-avatar" type="url" placeholder="https://…"></label>
+          <label>About you<textarea id="profile-bio" rows="3" maxlength="400" placeholder="A line or two, if you like"></textarea></label>
+          <button class="btn btn-primary">Save profile</button>
+        </form>
+        <div class="data-actions">
+          <button id="export-data" class="btn btn-subtle">Export library JSON</button>
+          <label class="btn btn-subtle file-label">Import JSON<input id="import-data" type="file" accept="application/json" hidden></label>
+          <button id="signout" class="text-button danger">Sign out</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="collection-dialog" class="modal small-modal">
+      <form method="dialog" class="modal-head">
+        <div><p class="eyebrow">MAKE IT YOURS</p><h2>New collection</h2></div>
+        <button class="icon-button" value="cancel">×</button>
+      </form>
+      <div class="modal-body">
+        <form id="collection-form" class="stack-form">
+          <label>Collection name<input id="collection-name" required maxlength="80" placeholder="A few favorites"></label>
+          <button class="btn btn-primary">Create collection</button>
+        </form>
+      </div>
+    </dialog>
+
+    <div id="toast" class="toast" role="status"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
