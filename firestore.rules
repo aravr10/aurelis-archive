@@ -1,0 +1,86 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
+    function validProfile() {
+      return request.resource.data.keys().hasOnly([
+        'username', 'email', 'bio', 'avatar', 'created_at'
+      ])
+      && request.resource.data.username is string
+      && request.resource.data.username.size() >= 1
+      && request.resource.data.username.size() <= 24
+      && request.resource.data.email is string
+      && request.resource.data.email.size() <= 320
+      && request.resource.data.email == request.auth.token.email
+      && request.resource.data.bio is string
+      && request.resource.data.bio.size() <= 400
+      && request.resource.data.avatar is string
+      && request.resource.data.avatar.size() <= 1000;
+    }
+
+    function validEntry() {
+      let data = request.resource.data;
+      return data.keys().hasOnly([
+        'title', 'normalized', 'media', 'status', 'cover', 'description',
+        'alt_titles', 'year', 'creator', 'genres', 'tags', 'rating',
+        'progress', 'total', 'started', 'completed', 'notes',
+        'notes_spoiler', 'review', 'review_spoiler', 'favorite',
+        'external_id', 'created_at', 'updated_at'
+      ])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+      && data.normalized is string && data.normalized.size() <= 200
+      && data.media in ['anime', 'manhwa']
+      && data.status in ['planning', 'current', 'completed', 'hold', 'dropped']
+      && data.cover is string && data.cover.size() <= 4000
+      && data.description is string && data.description.size() <= 12000
+      && (data.year == null || (data.year is int && data.year >= 1800 && data.year <= 2200))
+      && data.creator is string && data.creator.size() <= 500
+      && data.alt_titles is list && data.alt_titles.size() <= 30
+      && data.genres is list && data.genres.size() <= 50
+      && data.tags is list && data.tags.size() <= 50
+      && (data.rating == null || (data.rating is number && data.rating >= 0 && data.rating <= 10))
+      && data.progress is number && data.progress >= 0 && data.progress <= 1000000
+      && (data.total == null || (data.total is number && data.total >= 0 && data.total <= 1000000))
+      && data.started is string && data.started.size() <= 10
+      && data.completed is string && data.completed.size() <= 10
+      && data.notes is string && data.notes.size() <= 12000
+      && data.review is string && data.review.size() <= 12000
+      && data.notes_spoiler is bool
+      && data.review_spoiler is bool
+      && data.favorite is bool
+      && data.external_id is string && data.external_id.size() <= 100
+      && data.created_at is string && data.created_at.size() <= 40
+      && data.updated_at is string && data.updated_at.size() <= 40;
+    }
+
+    function validCollection() {
+      return request.resource.data.keys().hasOnly(['name', 'entry_ids', 'created_at'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 1
+        && request.resource.data.name.size() <= 80
+        && request.resource.data.entry_ids is list
+        && request.resource.data.entry_ids.size() <= 1000;
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && validProfile();
+      allow delete: if false;
+
+      match /entries/{entryId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId) && validEntry();
+        allow delete: if isOwner(userId);
+      }
+
+      match /collections/{collectionId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId) && validCollection();
+        allow delete: if isOwner(userId);
+      }
+    }
+  }
+}

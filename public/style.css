@@ -42,6 +42,11 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 a { color: inherit; text-decoration: none; }
 .hidden { display: none !important; }
+.boot-screen { display: grid; min-height: 100vh; align-content: center; justify-items: center; gap: 14px; color: var(--muted); }
+.boot-screen p { margin: 0; font-size: 13px; }
+.boot-mark { display: grid; width: 46px; height: 46px; place-items: center; border-radius: 15px; background: linear-gradient(145deg, #c9b8ff, #8d7add); box-shadow: 0 8px 30px #aa94ff42; color: #1d1930; font: 800 29px var(--display); letter-spacing: -4px; animation: boot-glow 1.8s ease-in-out infinite alternate; }
+.boot-mark span { color: #564988; }
+@keyframes boot-glow { to { box-shadow: 0 8px 36px #aa94ff72; transform: translateY(-2px); } }
 
 /* Navigation */
 .app { min-height: 100vh; }
@@ -459,6 +464,7 @@ kbd { margin-left: auto; padding: 2px 6px; border: 1px solid #4a4d67; border-rad
 .auth-form-wrap input { display: block; width: 100%; min-height: 46px; margin-top: 6px; padding: 10px 11px; border: 1px solid #3a4260; border-radius: 9px; outline: none; background: #20253b; color: var(--text); font-size: 14px; }
 .auth-form-wrap input:focus { border-color: #b19cf4; box-shadow: 0 0 0 3px #a38cf124; }
 .auth-form-wrap .text-button { width: 100%; margin-top: 8px; }
+.auth-form-wrap #google-signin { margin-top: 10px; }
 .auth-foot { margin-top: auto; color: #959bb4; font-size: 11px; }
 
 /* Statistics, tag chips, and loading states */

@@ -1,13 +1,9 @@
+import { api, firebaseReady, firebaseSetupError, resetPassword, signInWithGoogle, usingLocalBackend, waitForAuth } from './backend.js';
+
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 const state = { user: null, entries: [], collections: [], view: 'dashboard', query: '', sort: 'updated', filterStatus: 'all', filterMedia: 'all', filterTag: '', detail: null, editId: null, authMode: 'signin' };
 const statusNames = { planning: 'Want to explore', current: 'In progress', completed: 'Completed', hold: 'On hold', dropped: 'Dropped' };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const api = async (url, options = {}) => {
-  const r = await fetch(url, { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || 'Could not complete that action.');
-  return d;
-};
 const save = (id, data) => api(`/api/library/${id}`, { method: 'PATCH', body: JSON.stringify(data) }).then(({ entry }) => {
   const i = state.entries.findIndex(e => e.id === id);
   if (i >= 0) state.entries[i] = entry;
@@ -87,31 +83,82 @@ function dashboard() {
 function detailView(e) {
   if (!e) return '';
   const spoiler = (content, flag) => flag && content ? `<details class="spoiler"><summary>Reveal spoiler</summary><p>${esc(content)}</p></details>` : `<p>${content ? esc(content) : '<span class="row-sub">Nothing written yet.</span>'}</p>`;
-  return `<article class="detail detail-redesign"><section class="detail-hero">${e.cover ? `<img class="detail-backdrop" src="${esc(e.cover)}" alt="" width="1200" height="600">` : ''}<div class="detail-veil"></div><div class="detail-content"><button class="back-link" data-view-link="library">← Back to library</button><div class="detail-feature">${e.cover ? `<img class="detail-cover" src="${esc(e.cover)}" alt="Cover for ${esc(e.title)}" width="360" height="510">` : `<div class="detail-cover cover-placeholder">${esc(e.title)}</div>`}<div class="detail-main"><p class="eyebrow">${e.media === 'anime' ? 'ANIME' : 'MANHWA'} <span class="detail-dot">✦</span> ${statusNames[e.status]}</p><h1>${esc(e.title)}</h1><p class="alt-title">${(e.alt_titles || []).filter(a => a !== e.title).map(esc).join(' · ')}</p><div class="detail-meta">${e.year ? `<span>${e.year}</span>` : ''}${e.creator ? `<span>${esc(e.creator)}</span>` : ''}</div><p class="detail-description">${esc(e.description || 'No description added yet.')}</p><div class="detail-meta">${(e.genres || []).concat(e.tags || []).map(t => `<span class="detail-tag">${esc(t)}</span>`).join('')}</div><div class="detail-actions"><button class="btn btn-primary" data-edit="${e.id}">Edit title</button><button class="btn btn-glass" data-favorite="${e.id}">${e.favorite ? '♥ In your favorites' : '♡ Add to favorites'}</button><button class="text-button danger" data-delete="${e.id}">Delete title</button></div></div><div class="personal-score"><span>YOUR RATING</span><strong>${e.rating != null ? Number(e.rating).toFixed(1) : '—'}</strong><small>/ 10</small><div class="score-stars">${e.rating != null ? '★ ★ ★ ★ ★' : 'Not rated yet'}</div></div></div></div></section><div class="detail-grid detail-grid-redesign"><section class="detail-box progress-box"><div class="section-row"><h2>Your progress</h2><span class="status-orb">${statusNames[e.status]}</span></div><div class="detail-fields"><div class="field"><label>Status<select data-save="${e.id}" data-field="status">${Object.entries(statusNames).map(([k, v]) => `<option value="${k}" ${e.status === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label></div><div class="field"><label>Your rating / 10<input data-save="${e.id}" data-field="rating" type="number" min="0" max="10" step="0.1" value="${e.rating ?? ''}" placeholder="Not rated"></label></div><div class="field"><label>${e.media === 'anime' ? 'Episodes watched' : 'Chapters read'}<input data-save="${e.id}" data-field="progress" type="number" min="0" value="${e.progress || 0}"></label></div><div class="field"><label>Total ${e.media === 'anime' ? 'episodes' : 'chapters'}<input data-save="${e.id}" data-field="total" type="number" min="0" value="${e.total ?? ''}" placeholder="Unknown"></label></div><div class="field"><label>Started<input data-save="${e.id}" data-field="started" type="date" value="${esc(e.started || '')}"></label></div><div class="field"><label>Completed<input data-save="${e.id}" data-field="completed" type="date" value="${esc(e.completed || '')}"></label></div></div></section><section class="detail-box review-box"><div class="section-row"><h2>Your review</h2><button class="text-button" data-edit="${e.id}">Edit</button></div>${spoiler(e.review, e.review_spoiler)}</section><section class="detail-box"><div class="section-row"><h2>Personal notes</h2><button class="text-button" data-edit="${e.id}">Edit</button></div>${spoiler(e.notes, e.notes_spoiler)}</section><section class="detail-box"><div class="section-row"><h2>About this title</h2><span class="row-sub">Last updated ${new Date(e.updated_at + 'Z').toLocaleDateString()}</span></div><p>${e.creator ? `${esc(e.creator)}<br>` : ''}${e.year || 'Year not set'}<br>${e.media === 'anime' ? 'Anime' : 'Manhwa'}</p></section></div></article>`
+  const updatedAt = e.updated_at?.endsWith('Z') ? e.updated_at : `${e.updated_at || ''}Z`;
+  return `<article class="detail detail-redesign"><section class="detail-hero">${e.cover ? `<img class="detail-backdrop" src="${esc(e.cover)}" alt="" width="1200" height="600">` : ''}<div class="detail-veil"></div><div class="detail-content"><button class="back-link" data-view-link="library">← Back to library</button><div class="detail-feature">${e.cover ? `<img class="detail-cover" src="${esc(e.cover)}" alt="Cover for ${esc(e.title)}" width="360" height="510">` : `<div class="detail-cover cover-placeholder">${esc(e.title)}</div>`}<div class="detail-main"><p class="eyebrow">${e.media === 'anime' ? 'ANIME' : 'MANHWA'} <span class="detail-dot">✦</span> ${statusNames[e.status]}</p><h1>${esc(e.title)}</h1><p class="alt-title">${(e.alt_titles || []).filter(a => a !== e.title).map(esc).join(' · ')}</p><div class="detail-meta">${e.year ? `<span>${e.year}</span>` : ''}${e.creator ? `<span>${esc(e.creator)}</span>` : ''}</div><p class="detail-description">${esc(e.description || 'No description added yet.')}</p><div class="detail-meta">${(e.genres || []).concat(e.tags || []).map(t => `<span class="detail-tag">${esc(t)}</span>`).join('')}</div><div class="detail-actions"><button class="btn btn-primary" data-edit="${e.id}">Edit title</button><button class="btn btn-glass" data-favorite="${e.id}">${e.favorite ? '♥ In your favorites' : '♡ Add to favorites'}</button><button class="text-button danger" data-delete="${e.id}">Delete title</button></div></div><div class="personal-score"><span>YOUR RATING</span><strong>${e.rating != null ? Number(e.rating).toFixed(1) : '—'}</strong><small>/ 10</small><div class="score-stars">${e.rating != null ? '★ ★ ★ ★ ★' : 'Not rated yet'}</div></div></div></div></section><div class="detail-grid detail-grid-redesign"><section class="detail-box progress-box"><div class="section-row"><h2>Your progress</h2><span class="status-orb">${statusNames[e.status]}</span></div><div class="detail-fields"><div class="field"><label>Status<select data-save="${e.id}" data-field="status">${Object.entries(statusNames).map(([k, v]) => `<option value="${k}" ${e.status === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label></div><div class="field"><label>Your rating / 10<input data-save="${e.id}" data-field="rating" type="number" min="0" max="10" step="0.1" value="${e.rating ?? ''}" placeholder="Not rated"></label></div><div class="field"><label>${e.media === 'anime' ? 'Episodes watched' : 'Chapters read'}<input data-save="${e.id}" data-field="progress" type="number" min="0" value="${e.progress || 0}"></label></div><div class="field"><label>Total ${e.media === 'anime' ? 'episodes' : 'chapters'}<input data-save="${e.id}" data-field="total" type="number" min="0" value="${e.total ?? ''}" placeholder="Unknown"></label></div><div class="field"><label>Started<input data-save="${e.id}" data-field="started" type="date" value="${esc(e.started || '')}"></label></div><div class="field"><label>Completed<input data-save="${e.id}" data-field="completed" type="date" value="${esc(e.completed || '')}"></label></div></div></section><section class="detail-box review-box"><div class="section-row"><h2>Your review</h2><button class="text-button" data-edit="${e.id}">Edit</button></div>${spoiler(e.review, e.review_spoiler)}</section><section class="detail-box"><div class="section-row"><h2>Personal notes</h2><button class="text-button" data-edit="${e.id}">Edit</button></div>${spoiler(e.notes, e.notes_spoiler)}</section><section class="detail-box"><div class="section-row"><h2>About this title</h2><span class="row-sub">Last updated ${new Date(updatedAt).toLocaleDateString()}</span></div><p>${e.creator ? `${esc(e.creator)}<br>` : ''}${e.year || 'Year not set'}<br>${e.media === 'anime' ? 'Anime' : 'Manhwa'}</p></section></div></article>`
 }
 async function load() {
   const [me, lib, cols] = await Promise.all([api('/api/me'), api('/api/library'), api('/api/collections')]);
   state.user = me.user;
   state.entries = lib.entries;
   state.collections = cols.collections;
+  restoreRoute(false);
   render()
 }
+const pageViews = new Set(['dashboard', 'library', 'anime', 'manhwa', 'current', 'completed', 'planning', 'favorites', 'collections', 'statistics']);
+function restoreRoute(shouldRender = true) {
+  const [route, routeId] = decodeURIComponent(location.hash.slice(1)).split('/');
+  if (route === 'title' && routeId) {
+    state.detail = state.entries.find(entry => String(entry.id) === routeId) || null;
+    state.collection = null;
+    state.view = state.detail ? 'detail' : 'dashboard';
+  } else if (route === 'collection' && routeId) {
+    state.collection = state.collections.find(item => String(item.id) === routeId) || null;
+    state.detail = null;
+    state.view = 'collections';
+  } else if (pageViews.has(route)) {
+    state.view = route;
+    state.detail = null;
+    state.collection = null;
+  } else if (!route) {
+    state.view = 'dashboard';
+    state.detail = null;
+    state.collection = null;
+  }
+  if (shouldRender && state.user) render();
+}
+function syncRoute() {
+  const route = state.view === 'detail' && state.detail
+    ? `title/${encodeURIComponent(state.detail.id)}`
+    : state.view === 'collections' && state.collection
+      ? `collection/${encodeURIComponent(state.collection.id)}`
+      : state.view;
+  const hash = `#${route}`;
+  if (location.hash !== hash) history.pushState(null, '', hash);
+}
+window.addEventListener('hashchange', () => restoreRoute());
 function showAuth() {
   state.user = null;
+  $('#app-loading').classList.add('hidden');
   $('#app').classList.add('hidden');
   $('#auth-screen').classList.remove('hidden');
   $('#auth-title').textContent = state.authMode === 'signin' ? 'Welcome back' : 'Create your account';
-  $('#auth-caption').textContent = state.authMode === 'signin' ? 'Pick up where your last story left off.' : 'Choose a username and make a little space for your stories.';
+  $('#auth-caption').textContent = state.authMode === 'signin' ? 'Pick up where your last story left off.' : 'Choose a name, email, and password to keep your stories in sync.';
   $('#auth-submit').textContent = state.authMode === 'signin' ? 'Sign in' : 'Create account';
   $('#auth-pass').autocomplete = state.authMode === 'signin' ? 'current-password' : 'new-password';
-  $('#auth-error').textContent = ''
+  $('#auth-username-row').classList.toggle('hidden', !usingLocalBackend && state.authMode !== 'signup');
+  $('#auth-email-row').classList.toggle('hidden', usingLocalBackend);
+  $('#auth-user').required = usingLocalBackend || state.authMode === 'signup';
+  $('#auth-email').required = !usingLocalBackend;
+  $('#auth-reset').classList.toggle('hidden', usingLocalBackend || state.authMode !== 'signin');
+  $('#google-signin').classList.toggle('hidden', usingLocalBackend);
+  $('#auth-error').textContent = '';
+  $('#auth-submit').disabled = !firebaseReady;
+  $('#google-signin').disabled = !firebaseReady;
+  $('#auth-switch').textContent = state.authMode === 'signin' ? 'New here? Create an account' : 'Already have an account? Sign in';
 }
 $('#auth-form').addEventListener('submit', async ev => {
   ev.preventDefault();
   const btn = $('#auth-submit');
   btn.disabled = true;
   try {
-    await api(`/api/auth/${state.authMode}`, { method: 'POST', body: JSON.stringify({ username: $('#auth-user').value, password: $('#auth-pass').value }) });
+    await api(`/api/auth/${state.authMode}`, {
+      method: 'POST',
+      body: JSON.stringify({
+        username: $('#auth-user').value,
+        email: $('#auth-email').value,
+        password: $('#auth-pass').value
+      })
+    });
     await load()
   } catch (e) {
     $('#auth-error').textContent = e.message
@@ -123,11 +170,43 @@ $('#auth-switch').onclick = () => {
   state.authMode = state.authMode === 'signin' ? 'signup' : 'signin';
   showAuth()
 };
+$('#auth-reset').onclick = async () => {
+  try {
+    await resetPassword($('#auth-email').value);
+    $('#auth-error').textContent = 'Password reset instructions are on the way if that email has an account.';
+  } catch (error) {
+    $('#auth-error').textContent = error.message;
+  }
+};
+$('#google-signin').onclick = async () => {
+  const button = $('#google-signin');
+  button.disabled = true;
+  try {
+    await signInWithGoogle();
+    await load();
+  } catch (error) {
+    $('#auth-error').textContent = error.message;
+  } finally {
+    button.disabled = !firebaseReady;
+  }
+};
 async function init() {
   try {
+    if (!firebaseReady) {
+      showAuth();
+      $('#auth-error').textContent = firebaseSetupError;
+      return;
+    }
+    const user = await waitForAuth();
+    if (!user) {
+      state.authMode = 'signin';
+      showAuth();
+      return;
+    }
     await load()
-  } catch {
-    showAuth()
+  } catch (error) {
+    showAuth();
+    $('#auth-error').textContent = error.message;
   }
 } init();
 $('#navigation').addEventListener('click', e => {
@@ -153,7 +232,7 @@ document.addEventListener('click', e => {
 document.addEventListener('click', async e => {
   const d = e.target.closest('[data-detail]');
   if (d) {
-    state.detail = state.entries.find(x => x.id === Number(d.dataset.detail));
+    state.detail = state.entries.find(x => String(x.id) === d.dataset.detail);
     state.view = 'detail';
     render();
     return
@@ -168,7 +247,7 @@ document.addEventListener('click', async e => {
   }
   const p = e.target.closest('[data-progress]');
   if (p) {
-    const x = state.entries.find(z => z.id === Number(p.dataset.progress));
+    const x = state.entries.find(z => String(z.id) === p.dataset.progress);
     if (x) try {
       await save(x.id, { progress: Math.max(0, (x.progress || 0) + Number(p.dataset.delta)) });
       toast('Progress saved')
@@ -179,7 +258,7 @@ document.addEventListener('click', async e => {
   }
   const f = e.target.closest('[data-favorite]');
   if (f) {
-    const x = state.entries.find(z => z.id === Number(f.dataset.favorite));
+    const x = state.entries.find(z => String(z.id) === f.dataset.favorite);
     if (x) try {
       await save(x.id, { favorite: !x.favorite });
       toast(x.favorite ? 'Removed from favorites' : 'Added to favorites')
@@ -190,14 +269,14 @@ document.addEventListener('click', async e => {
   }
   const ed = e.target.closest('[data-edit]');
   if (ed) {
-    openEditor(state.entries.find(x => x.id === Number(ed.dataset.edit)));
+    openEditor(state.entries.find(x => String(x.id) === ed.dataset.edit));
     return
   }
   const del = e.target.closest('[data-delete]');
   if (del) {
     if (confirm('Delete this title and its personal tracking?')) try {
       await api(`/api/library/${del.dataset.delete}`, { method: 'DELETE' });
-      state.entries = state.entries.filter(x => x.id !== Number(del.dataset.delete));
+      state.entries = state.entries.filter(x => String(x.id) !== del.dataset.delete);
       state.detail = null;
       state.view = 'library';
       render();
@@ -222,7 +301,7 @@ document.addEventListener('click', async e => {
   }
   const oc = e.target.closest('[data-open-collection]');
   if (oc) {
-    state.collection = state.collections.find(c => c.id === Number(oc.dataset.openCollection));
+    state.collection = state.collections.find(c => String(c.id) === oc.dataset.openCollection);
     render();
     return
   }
@@ -230,7 +309,7 @@ document.addEventListener('click', async e => {
   if (dc) {
     if (confirm('Delete this collection? Titles in your library will stay.')) {
       await api(`/api/collections/${dc.dataset.deleteCollection}`, { method: 'DELETE' });
-      state.collections = state.collections.filter(c => c.id !== Number(dc.dataset.deleteCollection));
+      state.collections = state.collections.filter(c => String(c.id) !== dc.dataset.deleteCollection);
       render()
     }
     return
@@ -249,7 +328,7 @@ $('#content').addEventListener('change', async e => {
   if (inp) {
     const value = inp.type === 'number' ? (inp.value === '' ? null : Number(inp.value)) : inp.value;
     try {
-      await save(Number(inp.dataset.save), { [inp.dataset.field]: value });
+      await save(inp.dataset.save, { [inp.dataset.field]: value });
       toast('Saved')
     } catch (err) {
       toast(err.message)
@@ -270,10 +349,10 @@ $('#content').addEventListener('change', async e => {
   }
   if (e.target.id === 'collection-add' && e.target.value) {
     const c = state.collection;
-    c.entry_ids.push(Number(e.target.value));
+    c.entry_ids.push(e.target.value);
     await api(`/api/collections/${c.id}`, { method: 'PATCH', body: JSON.stringify({ entry_ids: c.entry_ids }) });
     state.collections = await api('/api/collections').then(x => x.collections);
-    state.collection = state.collections.find(x => x.id === c.id);
+    state.collection = state.collections.find(x => String(x.id) === String(c.id));
     render();
     toast('Added to collection')
   }
@@ -358,7 +437,8 @@ $('#import-data').onchange = async e => {
       delete copy.created_at;
       delete copy.updated_at;
       try {
-        await api('/api/library', { method: 'POST', body: JSON.stringify(copy) });
+        const { entry } = await api('/api/library', { method: 'POST', body: JSON.stringify(copy) });
+        state.entries.push(entry);
         count++
       } catch (err) {
         if (!err.message.includes('already in your library')) throw err
@@ -486,6 +566,7 @@ function libraryView() {
 function render() {
 
   if (!state.user) return;
+  $('#app-loading').classList.add('hidden');
 
   $('#app').classList.remove('hidden');
   $('#auth-screen').classList.add('hidden');
@@ -514,5 +595,5 @@ function render() {
     const favorites = sorted(state.entries.filter(e => e.favorite)).slice(0, 5);
     if (favorites.length) content.insertAdjacentHTML('beforeend', `<section class="shelf-section favorite-shelf"><div class="section-row"><div><h2>Saved favorites</h2><p>The titles you want to keep close.</p></div><button class="quiet-link" data-view-link="favorites">See all <span aria-hidden="true">↗</span></button></div><div class="shelf-track">${favorites.map(card).join('')}</div></section>`)
   }
-
+  syncRoute();
 }

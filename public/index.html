@@ -8,9 +8,13 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Sora:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/style.css">
+    <link rel="stylesheet" href="./style.css">
   </head>
   <body>
+    <div id="app-loading" class="boot-screen" role="status" aria-live="polite">
+      <span class="boot-mark">A<span>·</span></span>
+      <p>Opening your archive…</p>
+    </div>
     <div id="auth-screen" class="auth-screen hidden">
       <section class="auth-brand">
         <div class="brand-mark">A<span>·</span></div>
@@ -24,11 +28,14 @@
           <h2 id="auth-title">Welcome back</h2>
           <p id="auth-caption" class="muted">Pick up where your last story left off.</p>
           <form id="auth-form">
-            <label>Username<input id="auth-user" autocomplete="username" minlength="3" required placeholder="yourname"></label>
+            <label id="auth-username-row" class="hidden">Username<input id="auth-user" autocomplete="username" minlength="3" placeholder="yourname"></label>
+            <label id="auth-email-row">Email<input id="auth-email" type="email" autocomplete="email" required placeholder="you@example.com"></label>
             <label>Password<input id="auth-pass" type="password" autocomplete="current-password" minlength="10" required placeholder="At least 10 characters"></label>
             <button id="auth-submit" class="btn btn-primary full">Sign in</button>
             <p id="auth-error" class="form-error"></p>
           </form>
+          <button id="auth-reset" class="text-button">Forgot your password?</button>
+          <button id="google-signin" class="btn btn-subtle full">Continue with Google</button>
           <button id="auth-switch" class="text-button">New here? Create an account</button>
         </div>
         <p class="auth-foot">Your library stays on this device.</p>
@@ -125,6 +132,6 @@
     </dialog>
 
     <div id="toast" class="toast" role="status"></div>
-    <script type="module" src="/app.js"></script>
+    <script type="module" src="./app.js"></script>
   </body>
 </html>
