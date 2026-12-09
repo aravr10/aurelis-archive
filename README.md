@@ -18,7 +18,7 @@ Until the Firebase values and Firestore rules are configured, the GitHub Pages s
 
 The workflow at `.github/workflows/deploy-pages.yml` builds and deploys on every push to `main`. In the repository, open **Settings → Pages** and choose **GitHub Actions** as the build and deployment source. The first successful workflow run publishes the site at:
 
-`https://aravr10.github.io/aurelis-archive-recovery/`
+`https://aravr10.github.io/aurelis-archive/`
 
 This is a project site, so static assets use relative paths and the app keeps page navigation in the URL hash. Reloading a selected page restores that view. GitHub Pages sites are public even when their source repository is private. GitHub Pages also advises against using Pages for sensitive transactions such as sending passwords; for a production login site, Firebase Hosting is the safer hosting choice. See [GitHub Pages limits](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits). Private-repository Pages hosting requires GitHub Pro, Team, or Enterprise; GitHub Free supports Pages from public repositories.
 
