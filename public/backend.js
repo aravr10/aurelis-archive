@@ -3,7 +3,7 @@ import { firebaseConfig } from './firebase-config.js';
 const REQUIRED_CONFIG = ['apiKey', 'authDomain', 'projectId', 'appId'];
 const hasConfig = REQUIRED_CONFIG.every(key => Boolean(firebaseConfig[key]?.trim()));
 const localBackend = !hasConfig && ['localhost', '127.0.0.1'].includes(window.location.hostname);
-let appSdk = {}, authSdk = {}, firestoreSdk = {}, sdkLoadError = null;
+let appSdk = {}, authSdk = {}, firestoreSdk = {}, functionsSdk = {}, sdkLoadError = null;
 
 if (hasConfig) {
   try {
@@ -12,6 +12,7 @@ if (hasConfig) {
       import('https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js'),
       import('https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js')
     ]);
+    functionsSdk = await import('https://www.gstatic.com/firebasejs/13.4.0/firebase-functions.js').catch(() => ({}));
   } catch (error) {
     sdkLoadError = error;
   }
@@ -24,9 +25,12 @@ const {
   createUserWithEmailAndPassword,
   getAuth,
   onAuthStateChanged,
+  deleteUser,
+  getIdTokenResult,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
+  signInWithCustomToken,
   signInWithPopup,
   signOut,
   updateProfile
@@ -42,12 +46,18 @@ const {
   query,
   setDoc,
   updateDoc,
-  where
+  where,
+  orderBy,
+  limit,
+  runTransaction
 } = firestoreSdk;
+
+const { getFunctions, httpsCallable } = functionsSdk;
 
 const app = hasConfig && !sdkLoadError ? initializeApp(firebaseConfig) : null;
 const auth = app ? getAuth(app) : null;
 const db = app ? getFirestore(app) : null;
+const functions = app && getFunctions ? getFunctions(app, 'northamerica-northeast2') : null;
 const ENTRY_FIELDS = [
   'title', 'media', 'status', 'cover', 'description', 'alt_titles', 'year',
   'creator', 'genres', 'tags', 'rating', 'progress', 'total', 'started',
@@ -90,16 +100,31 @@ async function ensureProfile(user, preferredName = '') {
   if (!snapshot.exists()) {
     const username = preferredName.trim() || user.displayName || user.email?.split('@')[0] || 'Reader';
     const profile = {
-      username: username.slice(0, 24),
-      email: user.email || '',
-      bio: '',
-      avatar: user.photoURL || '',
-      created_at: new Date().toISOString()
+      username: username.slice(0, 24), email: user.email || '', bio: '',
+      avatar: String(user.photoURL || '').slice(0, 1000), created_at: new Date().toISOString()
     };
     await setDoc(reference, profile);
-    return { id: user.uid, ...profile };
+    return {
+      id: user.uid, ...profile, displayName: (user.displayName || username).slice(0, 48),
+      banner: '', favoriteAnime: '', favoriteManhwa: '',
+      profilePublic: true, libraryPublic: false, showActivity: true
+    };
   }
-  return { id: user.uid, ...snapshot.data(), email: user.email || '' };
+  const existing = snapshot.data();
+  const coreProfile = {
+    username: String(existing.username || user.displayName || user.email?.split('@')[0] || 'Reader').slice(0, 24),
+    email: user.email || existing.email || '',
+    bio: String(existing.bio || '').slice(0, 400),
+    avatar: String(existing.avatar || user.photoURL || '').slice(0, 1000)
+  };
+  await setDoc(reference, coreProfile, { merge: true });
+  return {
+    id: user.uid, ...existing, ...coreProfile,
+    displayName: existing.displayName || user.displayName || coreProfile.username,
+    banner: existing.banner || '', favoriteAnime: existing.favoriteAnime || '', favoriteManhwa: existing.favoriteManhwa || '',
+    profilePublic: existing.profilePublic !== false, libraryPublic: existing.libraryPublic === true,
+    showActivity: existing.showActivity !== false
+  };
 }
 
 async function getSignedInUser() {
@@ -126,6 +151,16 @@ async function signedInProfile() {
 function parseBody(options) {
   if (!options.body) return {};
   return typeof options.body === 'string' ? JSON.parse(options.body) : options.body;
+}
+
+async function callFunction(name, payload = {}) {
+  if (!functions || !httpsCallable) {
+    const error = new Error('Community and administration actions need deployed Firebase Cloud Functions. See the deployment steps in README.');
+    error.code = 'functions/not-found';
+    throw error;
+  }
+  const result = await httpsCallable(functions, name)(payload);
+  return result.data;
 }
 
 function normalizeEntry(input) {
@@ -280,6 +315,143 @@ async function collectionsRequest(path, method, body, user) {
   return null;
 }
 
+function cleanDoc(snapshot) {
+  return { id: snapshot.id, ...snapshot.data() };
+}
+
+async function platformRequest(path, method, body, user) {
+  const url = new URL(path, window.location.href);
+  const route = url.pathname;
+  const postMatch = /^\/api\/community\/posts(?:\/([^/]+))?$/.exec(route);
+  if (postMatch) {
+    const postId = postMatch[1];
+    const postsRef = collection(db, 'posts');
+    if (!postId && method === 'GET') {
+      const snap = await getDocs(query(postsRef, limit(120)));
+      const blocked = await getDocs(query(collection(db, 'users', user.uid, 'blocked'), limit(200)));
+      const blockedIds = new Set(blocked.docs.map(item => item.id));
+      let posts = snap.docs.map(cleanDoc).filter(item => !blockedIds.has(item.authorId));
+      const category = url.searchParams.get('category');
+      if (category && category !== 'all') posts = posts.filter(item => item.category === category);
+      const sort = url.searchParams.get('sort') || 'newest';
+      posts.sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (sort === 'popular' ? (b.likeCount || 0) - (a.likeCount || 0) : String(b.createdAt || '').localeCompare(a.createdAt || '')));
+      return { posts };
+    }
+    if (!postId && method === 'POST') return callFunction('createPost', body);
+    const reference = doc(db, 'posts', postId);
+    if (method === 'GET') {
+      const [snapshot, comments] = await Promise.all([
+        getDoc(reference), getDocs(query(collection(db, 'posts', postId, 'comments'), limit(200)))
+      ]);
+      if (!snapshot.exists()) throw new Error('Discussion not found.');
+      return { post: { id: snapshot.id, ...snapshot.data() }, comments: comments.docs.map(cleanDoc).sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || ''))) };
+    }
+    if (method === 'PATCH') {
+      const patch = { title: clean(body.title, 180), body: clean(body.body, 8000), spoiler: body.spoiler === true, updatedAt: new Date().toISOString() };
+      await updateDoc(reference, patch);
+      return { ok: true };
+    }
+    if (method === 'DELETE') { await deleteDoc(reference); return { ok: true }; }
+    return null;
+  }
+
+  if (route === '/api/community/comment' && method === 'POST') return callFunction('createComment', body);
+  if (route === '/api/community/report' && method === 'POST') return callFunction('reportContent', body);
+  if (route === '/api/community/react' && method === 'POST') return callFunction('reactToPost', body);
+  if (route === '/api/social/follow' && method === 'POST') return callFunction('followUser', body);
+  if (route === '/api/social/block' && method === 'POST') return callFunction('blockUser', body);
+
+  const profileMatch = /^\/api\/profiles(?:\/([^/]+))?$/.exec(route);
+  if (profileMatch) {
+    if (method === 'GET' && profileMatch[1]) {
+      const id = profileMatch[1] === 'me' ? user.uid : profileMatch[1];
+      const own = id === user.uid;
+      let snapshot;
+      try { snapshot = await getDoc(doc(db, 'publicProfiles', id)); }
+      catch (error) { if (!own) throw error; }
+      if (!snapshot?.exists() && !own) throw new Error('Profile not found.');
+      const result = snapshot?.exists() ? cleanDoc(snapshot) : { uid: id, ...(await ensureProfile(user)) };
+      let library = [];
+      if (own || result.libraryPublic) {
+        const entries = own
+          ? await getDocs(query(collection(db, 'users', id, 'entries'), limit(200)))
+          : await getDocs(query(collection(db, 'publicLibrary', id, 'entries'), limit(200)));
+        library = entries.docs.map(cleanDoc).map(item => ({
+          id: item.id, title: item.title, media: item.media, status: item.status, cover: item.cover,
+          description: item.description, year: item.year, creator: item.creator, genres: item.genres || [],
+          rating: item.rating, progress: item.progress, total: item.total, favorite: item.favorite,
+          review: item.review, review_spoiler: item.review_spoiler, updated_at: item.updated_at
+        }));
+      }
+      return { profile: result, library };
+    }
+    if (method === 'GET') {
+      const q = (url.searchParams.get('q') || '').toLowerCase();
+      const snap = await getDocs(query(collection(db, 'publicProfiles'), where('profilePublic', '==', true), limit(100)));
+      const profiles = snap.docs.map(cleanDoc).filter(item => item.profilePublic && item.uid !== user.uid && (!q || `${item.username} ${item.displayName} ${item.bio}`.toLowerCase().includes(q))).slice(0, 50);
+      return { profiles };
+    }
+    if (method === 'PATCH') {
+      const username = clean(body.username, 24);
+      if (!/^[\p{L}\p{N}_-]{3,24}$/u.test(username)) throw new Error('Choose a username with 3–24 letters, numbers, underscores, or hyphens.');
+      await callFunction('claimUsername', { username });
+      const { profile } = await callFunction('updatePublicProfile', body);
+      return { profile: { id: user.uid, ...profile, username, email: user.email || '' } };
+    }
+  }
+
+  if (route === '/api/social/following' && method === 'GET') {
+    const target = url.searchParams.get('uid') || user.uid;
+    const snap = await getDocs(query(collection(db, 'users', target, 'following'), limit(200)));
+    const profiles = await Promise.all(snap.docs.map(item => getDoc(doc(db, 'publicProfiles', item.id))));
+    return { profiles: profiles.filter(item => item.exists()).map(cleanDoc) };
+  }
+  if (route === '/api/social/followers' && method === 'GET') {
+    const target = url.searchParams.get('uid') || user.uid;
+    const snap = await getDocs(query(collection(db, 'users', target, 'followers'), limit(200)));
+    const profiles = await Promise.all(snap.docs.map(item => getDoc(doc(db, 'publicProfiles', item.id))));
+    return { profiles: profiles.filter(item => item.exists()).map(cleanDoc) };
+  }
+  if (route === '/api/social/notifications' && method === 'GET') {
+    const snap = await getDocs(query(collection(db, 'users', user.uid, 'notifications'), limit(100)));
+    return { notifications: snap.docs.map(cleanDoc).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))) };
+  }
+  if (route === '/api/social/activity' && method === 'GET') {
+    const followingSnap = await getDocs(query(collection(db, 'users', user.uid, 'following'), limit(200)));
+    const profiles = await Promise.all(followingSnap.docs.map(item => getDoc(doc(db, 'publicProfiles', item.id))));
+    const visibleIds = followingSnap.docs.filter((item, index) => profiles[index].exists() && profiles[index].get('showActivity') === true).map(item => item.id);
+    const activitySets = await Promise.all(visibleIds.map(id => getDocs(query(collection(db, 'activity'), where('uid', '==', id), limit(10)))));
+    const activity = activitySets.flatMap(snap => snap.docs.map(cleanDoc)).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).slice(0, 40);
+    return { activity };
+  }
+  const notificationMatch = /^\/api\/social\/notifications\/([^/]+)$/.exec(route);
+  if (notificationMatch && method === 'PATCH') {
+    await updateDoc(doc(db, 'users', user.uid, 'notifications', notificationMatch[1]), { read: body.read !== false });
+    return { ok: true };
+  }
+  if (route === '/api/community/announcements' && method === 'GET') {
+    const snap = await getDocs(query(collection(db, 'announcements'), limit(40)));
+    return { announcements: snap.docs.map(cleanDoc).filter(item => item.active).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))) };
+  }
+
+  const adminRoute = /^\/api\/admin(?:\/([^/]+))?$/.exec(route);
+  if (adminRoute) {
+    if (method === 'GET' && adminRoute[1] === 'identity') {
+      const token = await getIdTokenResult(user);
+      return { admin: token.claims.admin === true, emailVerified: user.emailVerified === true, email: user.email || '' };
+    }
+    if (method === 'POST' && adminRoute[1] === 'initialize') {
+      const result = await callFunction('initializeAdministrator');
+      await user.getIdToken(true);
+      return result;
+    }
+    if (method === 'POST') return callFunction('adminCommand', { action: body.action, target: body.target || '', payload: body.payload || {} });
+    return null;
+  }
+
+  return null;
+}
+
 export async function signInWithGoogle() {
   requireFirebase();
   await setPersistence(auth, browserLocalPersistence);
@@ -316,13 +488,29 @@ export async function api(url, options = {}) {
       if (!/^[\p{L}\p{N}_-]{3,24}$/u.test(username)) throw new Error('Choose a username with 3–24 letters, numbers, underscores, or hyphens.');
       await setPersistence(auth, browserLocalPersistence);
       const credential = await createUserWithEmailAndPassword(auth, String(body.email || '').trim(), String(body.password || ''));
-      await updateProfile(credential.user, { displayName: username });
-      await ensureProfile(credential.user, username);
+      try {
+        await updateProfile(credential.user, { displayName: String(body.displayName || username).slice(0, 48) });
+        try {
+          await callFunction('claimUsername', { username, displayName: body.displayName || username });
+        } catch (error) {
+          if (error.code !== 'functions/not-found' && error.code !== 'functions/unavailable') throw error;
+          // Keep email/password registration usable on Spark before Functions are deployed.
+        }
+        await ensureProfile(credential.user, username);
+      } catch (error) {
+        await deleteUser(credential.user).catch(() => {});
+        throw error;
+      }
       return { ok: true };
     }
     if (path === '/api/auth/signin' && method === 'POST') {
       await setPersistence(auth, browserLocalPersistence);
-      await signInWithEmailAndPassword(auth, String(body.email || '').trim(), String(body.password || ''));
+      const identifier = String(body.email || '').trim();
+      if (identifier.includes('@')) await signInWithEmailAndPassword(auth, identifier, String(body.password || ''));
+      else {
+        const result = await callFunction('usernameSignIn', { username: identifier, password: String(body.password || '') });
+        await signInWithCustomToken(auth, result.token);
+      }
       return { ok: true };
     }
     if (path === '/api/auth/signout' && method === 'POST') {
@@ -334,17 +522,32 @@ export async function api(url, options = {}) {
     }
 
     const { user } = await signedInProfile();
-    if (path === '/api/me' && method === 'GET') return { user: await ensureProfile(user) };
-    if (path === '/api/me' && method === 'PATCH') {
-      const profile = {
-        username: String(body.username || '').trim().slice(0, 24),
-        bio: String(body.bio || '').slice(0, 400),
-        avatar: String(body.avatar || '').slice(0, 1000)
-      };
-      if (!profile.username) throw new Error('A username is required.');
-      await setDoc(profileRef(user), profile, { merge: true });
-      return { user: { id: user.uid, email: user.email || '', ...profile } };
+    if (path === '/api/me' && method === 'GET') {
+      const token = await getIdTokenResult(user);
+      return { user: { ...await ensureProfile(user), admin: token.claims.admin === true } };
     }
+    if (path === '/api/me' && method === 'PATCH') {
+      const username = String(body.username || '').trim();
+      if (!username) throw new Error('A username is required.');
+      const current = await ensureProfile(user);
+      if (username !== current.username) await callFunction('claimUsername', { username, displayName: body.displayName || username });
+      try {
+        const updated = await callFunction('updatePublicProfile', body);
+        const profile = await ensureProfile(user);
+        return { user: { ...profile, ...updated.profile, id: user.uid, email: user.email || '', username } };
+      } catch (error) {
+        if (error.code !== 'functions/not-found' && error.code !== 'functions/unavailable') throw error;
+        const bio = String(body.bio || '').slice(0, 400);
+        const avatar = String(body.avatar || '').slice(0, 1000);
+        await updateDoc(profileRef(user), { bio, avatar });
+        return {
+          user: { ...current, username, bio, avatar },
+          warning: 'Your bio and profile image were saved. Username changes and public profile settings need Cloud Functions deployment.'
+        };
+      }
+    }
+    const platformResult = await platformRequest(url, method, body, user);
+    if (platformResult) return platformResult;
     const libraryResult = await libraryRequest(path, method, body, user);
     if (libraryResult) return libraryResult;
     const collectionResult = await collectionsRequest(path, method, body, user);

@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#10141d">
     <title>Aurelis Archive</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Sora:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -12,12 +13,12 @@
   </head>
   <body>
     <div id="app-loading" class="boot-screen" role="status" aria-live="polite">
-      <span class="boot-mark">A<span>·</span></span>
+      <img class="boot-logo" src="./logo-mark.svg" alt="">
       <p>Opening your archive…</p>
     </div>
     <div id="auth-screen" class="auth-screen hidden">
       <section class="auth-brand">
-        <div class="brand-mark">A<span>·</span></div>
+        <img class="brand-mark brand-logo" src="./logo-mark.svg" alt="Aurelis Archive">
         <h1>A little space for<br>everything you love.</h1>
         <p>Your personal record of stories watched, read, and remembered.</p>
         <div class="auth-art"><span>✦</span><span>夜に読む</span><span>chapter 018</span></div>
@@ -29,7 +30,8 @@
           <p id="auth-caption" class="muted">Pick up where your last story left off.</p>
           <form id="auth-form">
             <label id="auth-username-row" class="hidden">Username<input id="auth-user" autocomplete="username" minlength="3" placeholder="yourname"></label>
-            <label id="auth-email-row">Email<input id="auth-email" type="email" autocomplete="email" required placeholder="you@example.com"></label>
+            <label id="auth-email-row">Email or username<input id="auth-email" type="text" autocomplete="username" required placeholder="you@example.com or yourname"></label>
+            <label id="auth-displayname-row" class="hidden">Display name<input id="auth-displayname" maxlength="48" placeholder="How you want to appear"></label>
             <label>Password<input id="auth-pass" type="password" autocomplete="current-password" minlength="10" required placeholder="At least 10 characters"></label>
             <button id="auth-submit" class="btn btn-primary full">Sign in</button>
             <p id="auth-error" class="form-error"></p>
@@ -38,14 +40,14 @@
           <button id="google-signin" class="btn btn-subtle full">Continue with Google</button>
           <button id="auth-switch" class="text-button">New here? Create an account</button>
         </div>
-        <p class="auth-foot">Your library stays on this device.</p>
+        <p class="auth-foot">Your archive, ready wherever you sign in.</p>
       </section>
     </div>
 
     <div id="app" class="app hidden">
       <aside class="sidebar">
         <a class="brand" href="#dashboard">
-          <span class="brand-mark">A<span>·</span></span>
+          <img class="brand-mark brand-logo" src="./logo-mark.svg" alt="">
           <span>Aurelis Archive<small>your story archive</small></span>
         </a>
         <button class="add-button" id="add-open"><span>＋</span> Add a title <kbd>N</kbd></button>
@@ -63,6 +65,12 @@
           <button data-view="favorites" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20.8 8.8c0 5-8.8 11-8.8 11s-8.8-6-8.8-11a4.5 4.5 0 0 1 8.8-1 4.5 4.5 0 0 1 8.8 1Z"/></svg></span><b>Favorites</b></button>
           <button data-view="collections" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><rect x="13" y="13" width="7" height="7" rx="1"/></svg></span><b>Collections</b></button>
           <button data-view="statistics" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 19V5m0 14h16M8 16v-5m4 5V7m4 9v-8"/></svg></span><b>Statistics</b></button>
+          <p class="nav-label nav-spaced">THE COMMUNITY</p>
+          <button data-view="discover" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5M8 10h5M10.5 7.5v5"/></svg></span><b>Discover</b></button>
+          <button data-view="community" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4zM8 9h8M8 12h5"/></svg></span><b>Community</b></button>
+          <button data-view="notifications" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg></span><b>Notifications</b><i id="notification-count" class="hidden">0</i></button>
+          <button data-view="profile" class="nav-item"><span aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg></span><b>My profile</b></button>
+          <button data-view="admin" id="admin-nav" class="nav-item hidden"><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3 20 6v5c0 5-3 8-8 10-5-2-8-5-8-10V6zM9 12l2 2 4-4"/></svg></span><b>Admin center</b></button>
         </nav>
         <div class="sidebar-bottom">
           <div class="profile-mini">
@@ -106,13 +114,21 @@
       <div class="modal-body">
         <form id="profile-form" class="stack-form">
           <label>Username<input id="profile-username" required></label>
+          <label>Display name<input id="profile-display-name" maxlength="48" required></label>
           <label>Profile image URL<input id="profile-avatar" type="url" placeholder="https://…"></label>
-          <label>About you<textarea id="profile-bio" rows="3" maxlength="400" placeholder="A line or two, if you like"></textarea></label>
+          <label>Profile banner URL<input id="profile-banner" type="url" placeholder="https://…"></label>
+          <label>About you<textarea id="profile-bio" rows="3" maxlength="500" placeholder="A line or two, if you like"></textarea></label>
+          <label>Favorite anime<input id="profile-favorite-anime" maxlength="100"></label>
+          <label>Favorite manhwa<input id="profile-favorite-manhwa" maxlength="100"></label>
+          <label class="check-row"><input id="profile-public" type="checkbox"> Public profile</label>
+          <label class="check-row"><input id="library-public" type="checkbox"> Share my library, ratings, and reviews</label>
+          <label class="check-row"><input id="activity-public" type="checkbox"> Show public activity</label>
           <button class="btn btn-primary">Save profile</button>
         </form>
         <div class="data-actions">
           <button id="export-data" class="btn btn-subtle">Export library JSON</button>
-          <label class="btn btn-subtle file-label">Import JSON<input id="import-data" type="file" accept="application/json" hidden></label>
+          <button id="export-csv" class="btn btn-subtle">Export library CSV</button>
+          <label class="btn btn-subtle file-label">Import JSON or CSV<input id="import-data" type="file" accept="application/json,.csv,text/csv" hidden></label>
           <button id="signout" class="text-button danger">Sign out</button>
         </div>
       </div>

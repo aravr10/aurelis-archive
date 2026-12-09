@@ -1,0 +1,537 @@
+import { initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { FieldValue, getFirestore } from 'firebase-admin/firestore';
+import { HttpsError, onCall } from 'firebase-functions/v2/https';
+import { onDocumentWritten } from 'firebase-functions/v2/firestore';
+
+initializeApp();
+
+const db = getFirestore();
+const auth = getAuth();
+const REGION = 'northamerica-northeast2';
+const ADMIN_EMAIL = 'aravraina09@gmail.com';
+const USERNAME = /^[\p{L}\p{N}_-]{3,24}$/u;
+const now = () => new Date().toISOString();
+const clean = (value, max = 2000) => String(value ?? '').trim().slice(0, max);
+const userRef = uid => db.doc(`users/${uid}`);
+const publicRef = uid => db.doc(`publicProfiles/${uid}`);
+const usernameRef = name => db.doc(`usernames/${name.toLowerCase()}`);
+
+async function requireUser(request) {
+  if (!request.auth?.uid) throw new HttpsError('unauthenticated', 'Sign in to continue.');
+  const ref = userRef(request.auth.uid);
+  const snap = await ref.get();
+  if (snap.exists && ['suspended', 'banned'].includes(snap.get('accountStatus'))) {
+    throw new HttpsError('permission-denied', 'This account cannot perform that action.');
+  }
+  return { uid: request.auth.uid, token: request.auth.token, ref, data: snap.data() || {} };
+}
+
+function requireAdmin(user) {
+  if (user.token.admin !== true) throw new HttpsError('permission-denied', 'Administrator access is required.');
+}
+
+async function writeNotification(uid, type, actor, data = {}) {
+  if (!uid || uid === actor.uid) return;
+  const blocked = await db.doc(`users/${uid}/blocked/${actor.uid}`).get();
+  if (blocked.exists) return;
+  await db.collection(`users/${uid}/notifications`).add({
+    type, actorId: actor.uid, actorName: actor.username || 'A reader',
+    actorAvatar: actor.avatar || '', read: false, createdAt: now(), ...data
+  });
+}
+
+async function isBlockedBetween(first, second) {
+  const [left, right] = await Promise.all([
+    db.doc(`users/${first}/blocked/${second}`).get(),
+    db.doc(`users/${second}/blocked/${first}`).get()
+  ]);
+  return left.exists || right.exists;
+}
+
+async function actorFor(uid, token) {
+  const snap = await userRef(uid).get();
+  const profile = snap.data() || {};
+  return { uid, username: profile.username || 'Reader', avatar: profile.avatar || '', email: token.email || '' };
+}
+
+function safePublicEntry(entry) {
+  return {
+    title: entry.title || '', media: entry.media || 'anime', status: entry.status || 'planning',
+    cover: entry.cover || '', description: entry.description || '', year: entry.year ?? null,
+    creator: entry.creator || '', genres: entry.genres || [], rating: entry.rating ?? null,
+    progress: entry.progress || 0, total: entry.total ?? null, favorite: entry.favorite === true,
+    review: entry.review || '', review_spoiler: entry.review_spoiler === true,
+    updated_at: entry.updated_at || now()
+  };
+}
+
+async function syncPublicLibrary(uid, shared) {
+  const destination = db.doc(`publicLibrary/${uid}`);
+  if (!shared) {
+    await db.recursiveDelete(destination);
+    return;
+  }
+  const [entries, collections] = await Promise.all([
+    db.collection(`users/${uid}/entries`).get(),
+    db.collection(`users/${uid}/collections`).where('isPublic', '==', true).get()
+  ]);
+  await Promise.all([
+    ...entries.docs.map(item => db.doc(`publicLibrary/${uid}/entries/${item.id}`).set(safePublicEntry(item.data()))),
+    ...collections.docs.map(item => db.doc(`publicLibrary/${uid}/collections/${item.id}`).set({ name: item.get('name') || '', description: clean(item.get('description'), 500), entry_ids: item.get('entry_ids') || [], updatedAt: now() }))
+  ]);
+}
+
+export const claimUsername = onCall({ region: REGION }, async request => {
+  const user = await requireUser(request);
+  const name = clean(request.data?.username, 24);
+  const displayName = clean(request.data?.displayName, 48) || name;
+  if (!USERNAME.test(name)) throw new HttpsError('invalid-argument', 'Use 3–24 letters, numbers, underscores, or hyphens.');
+  const key = name.toLowerCase();
+  const desiredRef = usernameRef(key);
+  const profile = user.ref;
+  const publicProfile = publicRef(user.uid);
+
+  await db.runTransaction(async tx => {
+    const [reserved, oldProfile] = await Promise.all([tx.get(desiredRef), tx.get(profile)]);
+    if (reserved.exists && reserved.get('uid') !== user.uid) throw new HttpsError('already-exists', 'That username is already taken.');
+    const oldKey = oldProfile.get('usernameKey');
+    if (oldKey && oldKey !== key) {
+      const oldRef = usernameRef(oldKey);
+      const oldReservation = await tx.get(oldRef);
+      if (oldReservation.get('uid') === user.uid) tx.delete(oldRef);
+    }
+    tx.set(desiredRef, { uid: user.uid, createdAt: FieldValue.serverTimestamp() });
+    tx.set(profile, { username: name, usernameKey: key, email: user.token.email || '', displayName }, { merge: true });
+    tx.set(publicProfile, { uid: user.uid, username: name, displayName, avatar: oldProfile.get('avatar') || '', bio: oldProfile.get('bio') || '', profilePublic: oldProfile.get('profilePublic') !== false, libraryPublic: oldProfile.get('libraryPublic') === true, showActivity: oldProfile.get('showActivity') !== false, updatedAt: now() }, { merge: true });
+  });
+  return { username: name };
+});
+
+export const updatePublicProfile = onCall({ region: REGION }, async request => {
+  const user = await requireUser(request);
+  const input = request.data || {};
+  const displayName = clean(input.displayName, 48) || user.data.username || 'Reader';
+  const bio = clean(input.bio, 500);
+  const avatar = clean(input.avatar, 1500);
+  const banner = clean(input.banner, 2000);
+  const favoriteAnime = clean(input.favoriteAnime, 100);
+  const favoriteManhwa = clean(input.favoriteManhwa, 100);
+  const profilePublic = input.profilePublic !== false;
+  const libraryPublic = input.libraryPublic === true;
+  const showActivity = input.showActivity !== false;
+  const values = { displayName, bio, avatar, banner, favoriteAnime, favoriteManhwa, profilePublic, libraryPublic, showActivity, updatedAt: now() };
+  await user.ref.set(values, { merge: true });
+  await publicRef(user.uid).set({ uid: user.uid, username: user.data.username || 'Reader', ...values }, { merge: true });
+  await syncPublicLibrary(user.uid, libraryPublic);
+  return { profile: values };
+});
+
+export const followUser = onCall({ region: REGION }, async request => {
+  const actor = await requireUser(request);
+  const targetId = clean(request.data?.targetId, 128);
+  if (!targetId || targetId === actor.uid) throw new HttpsError('invalid-argument', 'Choose another profile to follow.');
+  const targetProfile = await publicRef(targetId).get();
+  if (!targetProfile.exists || targetProfile.get('profilePublic') === false) throw new HttpsError('not-found', 'That profile is unavailable.');
+  if (await isBlockedBetween(actor.uid, targetId)) throw new HttpsError('permission-denied', 'This profile is unavailable.');
+  const followingRef = db.doc(`users/${actor.uid}/following/${targetId}`);
+  const followerRef = db.doc(`users/${targetId}/followers/${actor.uid}`);
+  const blockedRef = db.doc(`users/${targetId}/blocked/${actor.uid}`);
+  let following = false;
+  await db.runTransaction(async tx => {
+    const [current, blocked, actorProfile, targetProfile] = await Promise.all([tx.get(followingRef), tx.get(blockedRef), tx.get(publicRef(actor.uid)), tx.get(publicRef(targetId))]);
+    if (blocked.exists) throw new HttpsError('permission-denied', 'This profile is not available.');
+    if (current.exists) {
+      tx.delete(followingRef); tx.delete(followerRef); following = false;
+      tx.set(publicRef(actor.uid), { uid: actor.uid, followingCount: Math.max(0, (actorProfile.get('followingCount') || 0) - 1) }, { merge: true });
+      tx.set(publicRef(targetId), { uid: targetId, followerCount: Math.max(0, (targetProfile.get('followerCount') || 0) - 1) }, { merge: true });
+    } else {
+      tx.set(followingRef, { uid: targetId, createdAt: now() });
+      tx.set(followerRef, { uid: actor.uid, createdAt: now() }); following = true;
+      tx.set(publicRef(actor.uid), { uid: actor.uid, followingCount: (actorProfile.get('followingCount') || 0) + 1 }, { merge: true });
+      tx.set(publicRef(targetId), { uid: targetId, followerCount: (targetProfile.get('followerCount') || 0) + 1 }, { merge: true });
+    }
+  });
+  if (following) await writeNotification(targetId, 'follow', await actorFor(actor.uid, actor.token));
+  return { following };
+});
+
+export const createPost = onCall({ region: REGION }, async request => {
+  const user = await requireUser(request);
+  const title = clean(request.data?.title, 180);
+  const body = clean(request.data?.body, 8000);
+  const category = clean(request.data?.category, 40);
+  const allowed = ['anime', 'manhwa', 'recommendations', 'theories', 'reviews', 'general'];
+  if (!title || body.length < 5 || !allowed.includes(category)) throw new HttpsError('invalid-argument', 'Add a title, a little more detail, and choose a category.');
+  const limiter = db.doc(`users/${user.uid}/limits/community`);
+  const actor = await actorFor(user.uid, user.token);
+  const postRef = db.collection('posts').doc();
+  const post = {
+    title, body, category, spoiler: request.data?.spoiler === true,
+    seriesId: clean(request.data?.seriesId, 128), seriesTitle: clean(request.data?.seriesTitle, 200),
+    authorId: user.uid, authorName: actor.username, authorAvatar: actor.avatar,
+    createdAt: now(), updatedAt: now(), commentCount: 0, likeCount: 0, dislikeCount: 0,
+    locked: false, pinned: false
+  };
+  await db.runTransaction(async tx => {
+    const current = await tx.get(limiter);
+    const last = current.get('postAt')?.toMillis?.() || 0;
+    if (Date.now() - last < 30_000) throw new HttpsError('resource-exhausted', 'Please wait a moment before posting again.');
+    tx.create(postRef, post);
+    tx.set(limiter, { postAt: FieldValue.serverTimestamp() }, { merge: true });
+  });
+  await db.collection('activity').add({ type: 'post', uid: user.uid, username: actor.username, postId: postRef.id, createdAt: now() });
+  return { id: postRef.id, ...post };
+});
+
+export const createComment = onCall({ region: REGION }, async request => {
+  const user = await requireUser(request);
+  const postId = clean(request.data?.postId, 128);
+  const parentId = clean(request.data?.parentId, 128);
+  const text = clean(request.data?.text, 3000);
+  if (!postId || text.length < 1) throw new HttpsError('invalid-argument', 'Write a comment first.');
+  const postRef = db.doc(`posts/${postId}`);
+  const postSnapshot = await postRef.get();
+  if (!postSnapshot.exists) throw new HttpsError('not-found', 'Discussion not found.');
+  if (await isBlockedBetween(user.uid, postSnapshot.get('authorId'))) throw new HttpsError('permission-denied', 'This discussion is unavailable.');
+  const limiter = db.doc(`users/${user.uid}/limits/community`);
+  const actor = await actorFor(user.uid, user.token);
+  const ref = db.collection(`posts/${postId}/comments`).doc();
+  let postData;
+  await db.runTransaction(async tx => {
+    const [post, currentLimit] = await Promise.all([tx.get(postRef), tx.get(limiter)]);
+    if (!post.exists) throw new HttpsError('not-found', 'Discussion not found.');
+    if (post.get('locked')) throw new HttpsError('failed-precondition', 'This discussion is locked.');
+    const last = currentLimit.get('commentAt')?.toMillis?.() || 0;
+    if (Date.now() - last < 3_000) throw new HttpsError('resource-exhausted', 'Please slow down before commenting again.');
+    if (parentId) {
+      const parent = await tx.get(db.doc(`posts/${postId}/comments/${parentId}`));
+      if (!parent.exists) throw new HttpsError('not-found', 'The comment you are replying to no longer exists.');
+    }
+    postData = post.data();
+    tx.create(ref, { id: ref.id, postId, parentId, text, spoiler: request.data?.spoiler === true, authorId: user.uid, authorName: actor.username, authorAvatar: actor.avatar, createdAt: now(), upvotes: 0, downvotes: 0 });
+    tx.update(postRef, { commentCount: FieldValue.increment(1), updatedAt: now() });
+    tx.set(limiter, { commentAt: FieldValue.serverTimestamp() }, { merge: true });
+  });
+  if (postData.authorId !== user.uid) await writeNotification(postData.authorId, 'comment', actor, { postId, postTitle: postData.title });
+  return { id: ref.id };
+});
+
+export const reportContent = onCall({ region: REGION }, async request => {
+  const user = await requireUser(request);
+  const type = clean(request.data?.contentType, 20);
+  const contentId = clean(request.data?.contentId, 128);
+  const reason = clean(request.data?.reason, 40);
+  const detail = clean(request.data?.detail, 1000);
+  const postId = clean(request.data?.postId, 128);
+  if (!['post', 'comment', 'user'].includes(type) || !contentId || !['inappropriate', 'spam', 'harassment', 'impersonation', 'other'].includes(reason)) throw new HttpsError('invalid-argument', 'Choose a valid report reason.');
+  let target;
+  if (type === 'post') target = await db.doc(`posts/${contentId}`).get();
+  if (type === 'comment') {
+    if (!postId) throw new HttpsError('invalid-argument', 'A comment report must include its discussion id.');
+    target = await db.doc(`posts/${postId}/comments/${contentId}`).get();
+  }
+  if (type === 'user') target = await publicRef(contentId).get();
+  if (!target?.exists || (type === 'user' && contentId === user.uid)) throw new HttpsError('not-found', 'That content is unavailable.');
+  if (type !== 'user' && target.get('authorId') === user.uid) throw new HttpsError('failed-precondition', 'You cannot report your own content.');
+  const pending = db.collection('reports').where('reporterId', '==', user.uid).where('status', '==', 'pending').limit(5);
+  const ref = db.collection('reports').doc();
+  await db.runTransaction(async tx => {
+    const recent = await tx.get(pending);
+    if (recent.size >= 5) throw new HttpsError('resource-exhausted', 'You have several reports waiting for review.');
+    tx.create(ref, { contentType: type, contentId, postId, reason, detail, reporterId: user.uid, status: 'pending', createdAt: now(), reviewedAt: null, reviewedBy: null });
+  });
+  return { id: ref.id };
+});
+
+export const reactToPost = onCall({ region: REGION }, async request => {
+  const user = await requireUser(request);
+  const postId = clean(request.data?.postId, 128);
+  const reaction = request.data?.reaction;
+  if (!postId || !['like', 'dislike', 'none'].includes(reaction)) throw new HttpsError('invalid-argument', 'Choose like or dislike.');
+  const postRef = db.doc(`posts/${postId}`), reactionRef = db.doc(`posts/${postId}/reactions/${user.uid}`);
+  let result = 'none';
+  let postData;
+  await db.runTransaction(async tx => {
+    const [post, previous] = await Promise.all([tx.get(postRef), tx.get(reactionRef)]);
+    if (!post.exists) throw new HttpsError('not-found', 'Discussion not found.');
+    if (await isBlockedBetween(user.uid, post.get('authorId'))) throw new HttpsError('permission-denied', 'This discussion is unavailable.');
+    postData = post.data();
+    const old = previous.get('type') || 'none';
+    result = old === reaction ? 'none' : reaction;
+    if (old !== 'none') tx.update(postRef, { [`${old}Count`]: FieldValue.increment(-1) });
+    if (result !== 'none') {
+      tx.set(reactionRef, { uid: user.uid, type: result, updatedAt: now() });
+      tx.update(postRef, { [`${result}Count`]: FieldValue.increment(1) });
+    } else tx.delete(reactionRef);
+  });
+  if (result !== 'none') await writeNotification(postData.authorId, 'reaction', await actorFor(user.uid, user.token), { postId, postTitle: postData.title });
+  return { reaction: result };
+});
+
+export const blockUser = onCall({ region: REGION }, async request => {
+  const user = await requireUser(request);
+  const targetId = clean(request.data?.targetId, 128);
+  if (!targetId || targetId === user.uid) throw new HttpsError('invalid-argument', 'Choose another account.');
+  const targetProfile = await publicRef(targetId).get();
+  if (!targetProfile.exists) throw new HttpsError('not-found', 'That profile is unavailable.');
+  const blockRef = db.doc(`users/${user.uid}/blocked/${targetId}`);
+  const following = db.doc(`users/${user.uid}/following/${targetId}`);
+  const follower = db.doc(`users/${targetId}/followers/${user.uid}`);
+  const followedBy = db.doc(`users/${targetId}/following/${user.uid}`);
+  const myFollower = db.doc(`users/${user.uid}/followers/${targetId}`);
+  const exists = await blockRef.get();
+  if (exists.exists) await blockRef.delete(); else {
+    await db.runTransaction(async tx => {
+      const [currentFollowing, currentFollowedBy, actorProfile, targetProfile] = await Promise.all([tx.get(following), tx.get(followedBy), tx.get(publicRef(user.uid)), tx.get(publicRef(targetId))]);
+      tx.set(blockRef, { uid: targetId, createdAt: now() });
+      tx.delete(following); tx.delete(follower); tx.delete(followedBy); tx.delete(myFollower);
+      const actorFollowing = (actorProfile.get('followingCount') || 0) - (currentFollowing.exists ? 1 : 0);
+      const actorFollowers = (actorProfile.get('followerCount') || 0) - (currentFollowedBy.exists ? 1 : 0);
+      const targetFollowing = (targetProfile.get('followingCount') || 0) - (currentFollowedBy.exists ? 1 : 0);
+      const targetFollowers = (targetProfile.get('followerCount') || 0) - (currentFollowing.exists ? 1 : 0);
+      tx.set(publicRef(user.uid), { uid: user.uid, followingCount: Math.max(0, actorFollowing), followerCount: Math.max(0, actorFollowers) }, { merge: true });
+      tx.set(publicRef(targetId), { uid: targetId, followingCount: Math.max(0, targetFollowing), followerCount: Math.max(0, targetFollowers) }, { merge: true });
+    });
+  }
+  return { blocked: !exists.exists };
+});
+
+export const adminCommand = onCall({ region: REGION, timeoutSeconds: 60 }, async request => {
+  const admin = await requireUser(request);
+  requireAdmin(admin);
+  const action = clean(request.data?.action, 40);
+  const target = clean(request.data?.target, 160);
+  const payload = request.data?.payload || {};
+  const audit = { adminId: admin.uid, adminEmail: admin.token.email || '', action, target, createdAt: now(), result: 'success' };
+  const finish = async result => {
+    await db.collection('adminAudit').add({ ...audit, resultSummary: clean(JSON.stringify(result), 800) });
+    return result;
+  };
+  try {
+    switch (action) {
+      case 'overview': {
+        const [users, posts, reports] = await Promise.all([auth.listUsers(1000), db.collection('posts').count().get(), db.collection('reports').where('status', '==', 'pending').count().get()]);
+        const [comments, anime, manhwa] = await Promise.all([
+          db.collectionGroup('comments').count().get(),
+          db.collectionGroup('entries').where('media', '==', 'anime').count().get(),
+          db.collectionGroup('entries').where('media', '==', 'manhwa').count().get()
+        ]);
+        const activeUsers = users.users.filter(user => !user.disabled).length;
+        return await finish({ users: users.users.length, activeUsers, posts: posts.data().count, comments: comments.data().count, anime: anime.data().count, manhwa: manhwa.data().count, pendingReports: reports.data().count });
+      }
+      case 'users': {
+        const result = await auth.listUsers(1000);
+        const q = clean(payload.query, 100).toLowerCase();
+        const matches = result.users.filter(u => !q || u.email?.toLowerCase().includes(q) || u.displayName?.toLowerCase().includes(q) || u.uid === q).slice(0, 100);
+        const rows = await Promise.all(matches.map(async u => {
+          const p = await userRef(u.uid).get();
+          return { uid: u.uid, email: u.email || '', username: p.get('username') || u.displayName || '', displayName: p.get('displayName') || u.displayName || '', createdAt: u.metadata.creationTime || '', disabled: u.disabled, status: p.get('accountStatus') || 'active', admin: u.customClaims?.admin === true };
+        }));
+        return await finish({ users: rows });
+      }
+      case 'user': {
+        const found = await findUser(target);
+        return await finish({ user: await adminUserInfo(found) });
+      }
+      case 'setAccountStatus': {
+        const found = await findUser(target);
+        if (found.uid === admin.uid) throw new HttpsError('failed-precondition', 'You cannot suspend or ban your own account.');
+        const status = payload.status;
+        if (!['active', 'suspended', 'banned'].includes(status)) throw new HttpsError('invalid-argument', 'Choose active, suspended, or banned.');
+        await userRef(found.uid).set({ accountStatus: status, statusUpdatedAt: now(), statusUpdatedBy: admin.uid }, { merge: true });
+        await auth.updateUser(found.uid, { disabled: status !== 'active' });
+        if (status !== 'active') await auth.revokeRefreshTokens(found.uid);
+        return await finish({ uid: found.uid, status });
+      }
+      case 'deleteUser': {
+        const found = await findUser(target);
+        if (found.uid === admin.uid) throw new HttpsError('failed-precondition', 'The admin command console cannot delete its signed-in administrator.');
+        const profile = await userRef(found.uid).get();
+        const key = profile.get('usernameKey');
+        if (key) await usernameRef(key).delete().catch(() => {});
+        await publicRef(found.uid).delete().catch(() => {});
+        const userDoc = userRef(found.uid);
+        await db.recursiveDelete(userDoc);
+        const posts = await db.collection('posts').where('authorId', '==', found.uid).get();
+        await Promise.all(posts.docs.map(doc => db.recursiveDelete(doc.ref)));
+        const comments = await db.collectionGroup('comments').where('authorId', '==', found.uid).get();
+        await Promise.all(comments.docs.map(doc => doc.ref.delete()));
+        await auth.deleteUser(found.uid);
+        return await finish({ uid: found.uid, deleted: true });
+      }
+      case 'posts': {
+        const snap = await db.collection('posts').orderBy('createdAt', 'desc').limit(60).get();
+        return await finish({ posts: snap.docs.map(d => ({ id: d.id, ...d.data() })) });
+      }
+      case 'post': {
+        const post = await db.doc(`posts/${target}`).get();
+        if (!post.exists) throw new HttpsError('not-found', 'Discussion not found.');
+        const comments = await db.collection(`posts/${target}/comments`).orderBy('createdAt', 'asc').limit(100).get();
+        return await finish({ post: { id: post.id, ...post.data() }, comments: comments.docs.map(doc => ({ id: doc.id, ...doc.data() })) });
+      }
+      case 'deletePost': {
+        const ref = db.doc(`posts/${target}`);
+        await db.recursiveDelete(ref);
+        return await finish({ id: target, deleted: true });
+      }
+      case 'deleteComment': {
+        const [postId, commentId] = target.split('/');
+        if (!postId || !commentId) throw new HttpsError('invalid-argument', 'Use postId/commentId for this action.');
+        await db.doc(`posts/${postId}/comments/${commentId}`).delete();
+        await db.doc(`posts/${postId}`).update({ commentCount: FieldValue.increment(-1) });
+        return await finish({ id: target, deleted: true });
+      }
+      case 'moderatePost': {
+        if (!['lock', 'unlock', 'pin', 'unpin'].includes(payload.mode)) throw new HttpsError('invalid-argument', 'Choose lock, unlock, pin, or unpin.');
+        const values = { updatedAt: now() };
+        if (payload.mode === 'lock' || payload.mode === 'unlock') values.locked = payload.mode === 'lock';
+        else values.pinned = payload.mode === 'pin';
+        await db.doc(`posts/${target}`).update(values);
+        return await finish({ id: target, ...values });
+      }
+      case 'reports': {
+        const snap = await db.collection('reports').where('status', '==', 'pending').orderBy('createdAt', 'desc').limit(100).get();
+        return await finish({ reports: snap.docs.map(d => ({ id: d.id, ...d.data() })) });
+      }
+      case 'report': {
+        const report = await db.doc(`reports/${target}`).get();
+        if (!report.exists) throw new HttpsError('not-found', 'Report not found.');
+        const data = report.data();
+        let content = null;
+        if (data.contentType === 'post') {
+          const item = await db.doc(`posts/${data.contentId}`).get();
+          if (item.exists) content = { id: item.id, ...item.data() };
+        } else if (data.contentType === 'comment' && data.postId) {
+          const item = await db.doc(`posts/${data.postId}/comments/${data.contentId}`).get();
+          if (item.exists) content = { id: item.id, ...item.data() };
+        } else if (data.contentType === 'user') {
+          const item = await publicRef(data.contentId).get();
+          if (item.exists) content = { uid: item.id, username: item.get('username'), displayName: item.get('displayName'), bio: item.get('bio') };
+        }
+        return await finish({ report: { id: report.id, ...data }, content });
+      }
+      case 'dismissReport': {
+        await db.doc(`reports/${target}`).update({ status: 'dismissed', reviewedAt: now(), reviewedBy: admin.uid });
+        return await finish({ id: target, status: 'dismissed' });
+      }
+      case 'resolveReport': {
+        const reportRef = db.doc(`reports/${target}`);
+        const report = await reportRef.get();
+        if (!report.exists) throw new HttpsError('not-found', 'Report not found.');
+        const data = report.data();
+        if (payload.remove === true && data.contentType === 'post') await db.recursiveDelete(db.doc(`posts/${data.contentId}`));
+        if (payload.remove === true && data.contentType === 'comment' && data.postId) {
+          await db.doc(`posts/${data.postId}/comments/${data.contentId}`).delete();
+          await db.doc(`posts/${data.postId}`).update({ commentCount: FieldValue.increment(-1) }).catch(() => {});
+        }
+        await reportRef.update({ status: 'resolved', reviewedAt: now(), reviewedBy: admin.uid, resolution: clean(payload.resolution, 300) });
+        return await finish({ id: target, status: 'resolved', removed: payload.remove === true });
+      }
+      case 'announcement': {
+        const text = clean(payload.message, 1500);
+        if (!text) throw new HttpsError('invalid-argument', 'Write an announcement first.');
+        const ref = await db.collection('announcements').add({ text, authorId: admin.uid, authorName: admin.data.username || 'Admin', pinned: true, createdAt: now(), active: true });
+        return await finish({ id: ref.id, text });
+      }
+      case 'setCategory': {
+        const category = clean(payload.category, 40);
+        const label = clean(payload.label, 60);
+        if (!/^[a-z0-9-]{2,40}$/.test(category) || !label) throw new HttpsError('invalid-argument', 'Provide a category key and label.');
+        await db.doc(`platform/categories/${category}`).set({ key: category, label, active: payload.active !== false, updatedAt: now(), updatedBy: admin.uid }, { merge: true });
+        return await finish({ category, label });
+      }
+      case 'dismissAnnouncement': {
+        await db.doc(`announcements/${target}`).update({ active: false, updatedAt: now() });
+        return await finish({ id: target, active: false });
+      }
+      default:
+        throw new HttpsError('invalid-argument', 'That administrator operation is not supported.');
+    }
+  } catch (error) {
+    audit.result = 'error';
+    audit.resultSummary = clean(error.message, 500);
+    await db.collection('adminAudit').add(audit);
+    throw error;
+  }
+});
+
+async function findUser(identifier) {
+  const input = clean(identifier, 160);
+  const reservation = await usernameRef(input.toLowerCase()).get();
+  if (reservation.exists) return auth.getUser(reservation.get('uid'));
+  try { return await auth.getUser(input); } catch {}
+  try { return await auth.getUserByEmail(input); } catch {}
+  throw new HttpsError('not-found', 'User not found.');
+}
+
+async function adminUserInfo(user) {
+  const profile = await userRef(user.uid).get();
+  const [posts, comments] = await Promise.all([
+    db.collection('posts').where('authorId', '==', user.uid).count().get(),
+    db.collectionGroup('comments').where('authorId', '==', user.uid).count().get()
+  ]);
+  return { uid: user.uid, email: user.email || '', username: profile.get('username') || '', displayName: profile.get('displayName') || '', createdAt: user.metadata.creationTime, status: profile.get('accountStatus') || 'active', posts: posts.data().count, comments: comments.data().count, admin: user.customClaims?.admin === true };
+}
+
+export const initializeAdministrator = onCall({ region: REGION }, async request => {
+  const uid = request.auth?.uid;
+  const email = String(request.auth?.token.email || '').toLowerCase();
+  if (!uid || email !== ADMIN_EMAIL || request.auth.token.email_verified !== true) {
+    throw new HttpsError('permission-denied', `Sign in to the verified ${ADMIN_EMAIL} account to initialize the administrator role.`);
+  }
+  const current = await auth.getUser(uid);
+  await auth.setCustomUserClaims(uid, { ...(current.customClaims || {}), admin: true });
+  await userRef(uid).set({ role: 'admin', roleGrantedAt: now() }, { merge: true });
+  return { initialized: true, refreshRequired: true };
+});
+
+export const syncPublicEntry = onDocumentWritten({ document: 'users/{uid}/entries/{entryId}', region: REGION }, async event => {
+  const { uid, entryId } = event.params;
+  const target = db.doc(`publicLibrary/${uid}/entries/${entryId}`);
+  const after = event.data?.after;
+  if (!after?.exists) { await target.delete().catch(() => {}); return; }
+  const profile = await publicRef(uid).get();
+  if (profile.get('libraryPublic') !== true) { await target.delete().catch(() => {}); return; }
+  await target.set(safePublicEntry(after.data()));
+});
+
+export const logPublicEntryActivity = onDocumentWritten({ document: 'users/{uid}/entries/{entryId}', region: REGION }, async event => {
+  if (!event.data?.after?.exists) return;
+  const { uid } = event.params;
+  const profile = await publicRef(uid).get();
+  if (!profile.exists || profile.get('showActivity') !== true) return;
+  const entry = event.data.after.data();
+  await db.collection('activity').add({
+    type: 'library-update', uid, username: profile.get('username') || 'Reader',
+    title: entry.title || '', media: entry.media || 'anime', status: entry.status || 'planning',
+    createdAt: now()
+  });
+});
+
+export const syncPublicCollection = onDocumentWritten({ document: 'users/{uid}/collections/{collectionId}', region: REGION }, async event => {
+  const { uid, collectionId } = event.params;
+  const target = db.doc(`publicLibrary/${uid}/collections/${collectionId}`);
+  const after = event.data?.after;
+  if (!after?.exists || after.get('isPublic') !== true || !(await publicRef(uid).get()).get('libraryPublic')) {
+    await target.delete().catch(() => {}); return;
+  }
+  const item = after.data();
+  await target.set({ name: item.name || '', description: item.description || '', entry_ids: item.entry_ids || [], position: item.position || 0, updatedAt: now() });
+});
+
+export const usernameSignIn = onCall({ region: REGION }, async request => {
+  const name = clean(request.data?.username, 24);
+  const password = String(request.data?.password || '');
+  if (!USERNAME.test(name) || password.length < 1) throw new HttpsError('invalid-argument', 'Enter a valid username and password.');
+  const reservation = await usernameRef(name.toLowerCase()).get();
+  if (!reservation.exists) throw new HttpsError('unauthenticated', 'Username or password is incorrect.');
+  const privateProfile = await userRef(reservation.get('uid')).get();
+  const email = privateProfile.get('email');
+  if (!email) throw new HttpsError('failed-precondition', 'This account needs email sign-in before username sign-in can be used.');
+  const apiKey = process.env.FIREBASE_WEB_API_KEY;
+  if (!apiKey) throw new HttpsError('failed-precondition', 'Set FIREBASE_WEB_API_KEY in the Cloud Functions environment before enabling username sign-in.');
+  const response = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, returnSecureToken: false }) });
+  if (!response.ok) throw new HttpsError('unauthenticated', 'Username or password is incorrect.');
+  return { token: await auth.createCustomToken(reservation.get('uid')) };
+});

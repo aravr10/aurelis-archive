@@ -1,7 +1,8 @@
 import { api, firebaseReady, firebaseSetupError, resetPassword, signInWithGoogle, usingLocalBackend, waitForAuth } from './backend.js';
+import { handlePlatformChange, handlePlatformClick, handlePlatformSubmit, loadPlatformView, platformView } from './platform.js';
 
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
-const state = { user: null, entries: [], collections: [], view: 'dashboard', query: '', sort: 'updated', filterStatus: 'all', filterMedia: 'all', filterTag: '', detail: null, editId: null, authMode: 'signin' };
+const state = { user: null, entries: [], collections: [], platform: {}, notifications: [], view: 'dashboard', query: '', sort: 'updated', filterStatus: 'all', filterMedia: 'all', filterTag: '', detail: null, editId: null, authMode: 'signin' };
 const statusNames = { planning: 'Want to explore', current: 'In progress', completed: 'Completed', hold: 'On hold', dropped: 'Dropped' };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const save = (id, data) => api(`/api/library/${id}`, { method: 'PATCH', body: JSON.stringify(data) }).then(({ entry }) => {
@@ -91,10 +92,19 @@ async function load() {
   state.user = me.user;
   state.entries = lib.entries;
   state.collections = cols.collections;
+  if (usingLocalBackend) state.notifications = [];
+  else {
+    try { state.notifications = (await api('/api/social/notifications')).notifications; }
+    catch { state.notifications = []; }
+  }
   restoreRoute(false);
+  if (['community', 'discover', 'profile', 'notifications', 'admin'].includes(state.view)) {
+    try { state.platformError = ''; await loadPlatformView(state.view, state); }
+    catch (error) { state.platformError = error.message; }
+  }
   render()
 }
-const pageViews = new Set(['dashboard', 'library', 'anime', 'manhwa', 'current', 'completed', 'planning', 'favorites', 'collections', 'statistics']);
+const pageViews = new Set(['dashboard', 'library', 'anime', 'manhwa', 'current', 'completed', 'planning', 'favorites', 'collections', 'statistics', 'community', 'discover', 'profile', 'notifications', 'admin']);
 function restoreRoute(shouldRender = true) {
   const [route, routeId] = decodeURIComponent(location.hash.slice(1)).split('/');
   if (route === 'title' && routeId) {
@@ -105,6 +115,11 @@ function restoreRoute(shouldRender = true) {
     state.collection = state.collections.find(item => String(item.id) === routeId) || null;
     state.detail = null;
     state.view = 'collections';
+  } else if (route === 'profile') {
+    state.profileId = routeId || state.user?.id;
+    state.view = 'profile';
+    state.detail = null;
+    state.collection = null;
   } else if (pageViews.has(route)) {
     state.view = route;
     state.detail = null;
@@ -121,11 +136,19 @@ function syncRoute() {
     ? `title/${encodeURIComponent(state.detail.id)}`
     : state.view === 'collections' && state.collection
       ? `collection/${encodeURIComponent(state.collection.id)}`
+      : state.view === 'profile' && state.profileId && state.profileId !== state.user?.id
+        ? `profile/${encodeURIComponent(state.profileId)}`
       : state.view;
   const hash = `#${route}`;
   if (location.hash !== hash) history.pushState(null, '', hash);
 }
-window.addEventListener('hashchange', () => restoreRoute());
+window.addEventListener('hashchange', async () => {
+  restoreRoute(false);
+  if (state.user && ['community', 'discover', 'profile', 'notifications', 'admin'].includes(state.view)) {
+    try { state.platformError = ''; await loadPlatformView(state.view, state); } catch (error) { state.platformError = error.message; toast(error.message); }
+  }
+  if (state.user) render();
+});
 function showAuth() {
   state.user = null;
   $('#app-loading').classList.add('hidden');
@@ -136,6 +159,7 @@ function showAuth() {
   $('#auth-submit').textContent = state.authMode === 'signin' ? 'Sign in' : 'Create account';
   $('#auth-pass').autocomplete = state.authMode === 'signin' ? 'current-password' : 'new-password';
   $('#auth-username-row').classList.toggle('hidden', !usingLocalBackend && state.authMode !== 'signup');
+  $('#auth-displayname-row').classList.toggle('hidden', usingLocalBackend || state.authMode !== 'signup');
   $('#auth-email-row').classList.toggle('hidden', usingLocalBackend);
   $('#auth-user').required = usingLocalBackend || state.authMode === 'signup';
   $('#auth-email').required = !usingLocalBackend;
@@ -155,6 +179,7 @@ $('#auth-form').addEventListener('submit', async ev => {
       method: 'POST',
       body: JSON.stringify({
         username: $('#auth-user').value,
+        displayName: $('#auth-displayname').value,
         email: $('#auth-email').value,
         password: $('#auth-pass').value
       })
@@ -216,7 +241,9 @@ $('#navigation').addEventListener('click', e => {
     state.detail = null;
     state.collection = null;
     state.filterTag = '';
-    render()
+    if (state.view === 'profile') state.profileId = state.user.id;
+    state.platformError = '';
+    loadPlatformView(state.view, state).then(render).catch(error => { state.platformError = error.message; render(); toast(error.message); });
   }
 });
 document.addEventListener('click', e => {
@@ -230,6 +257,7 @@ document.addEventListener('click', e => {
   }
 });
 document.addEventListener('click', async e => {
+  if (await handlePlatformClick(e, state, async (reload = true) => { if (reload) await loadPlatformView(state.view, state); render(); }, toast)) return;
   const d = e.target.closest('[data-detail]');
   if (d) {
     state.detail = state.entries.find(x => String(x.id) === d.dataset.detail);
@@ -324,6 +352,7 @@ document.addEventListener('click', async e => {
   if (ex) exportData();
 });
 $('#content').addEventListener('change', async e => {
+  if (handlePlatformChange(e, state, async () => { await loadPlatformView(state.view, state); render(); })) return;
   const inp = e.target.closest('[data-save]');
   if (inp) {
     const value = inp.type === 'number' ? (inp.value === '' ? null : Number(inp.value)) : inp.value;
@@ -366,6 +395,9 @@ $('#content').addEventListener('input', e => {
     f?.setSelectionRange(state.query.length, state.query.length)
   }
 });
+$('#content').addEventListener('submit', async e => {
+  if (await handlePlatformSubmit(e, state, async (reload = true) => { if (reload) await loadPlatformView(state.view, state); render(); }, toast)) return;
+});
 $('#global-search').addEventListener('input', e => {
   state.query = e.target.value;
   if (state.view === 'dashboard') state.view = 'library';
@@ -391,18 +423,26 @@ $('#collection-form').onsubmit = async e => {
 };
 function openProfile() {
   $('#profile-username').value = state.user.username;
+  $('#profile-display-name').value = state.user.displayName || state.user.username;
   $('#profile-avatar').value = state.user.avatar || '';
+  $('#profile-banner').value = state.user.banner || '';
   $('#profile-bio').value = state.user.bio || '';
+  $('#profile-favorite-anime').value = state.user.favoriteAnime || '';
+  $('#profile-favorite-manhwa').value = state.user.favoriteManhwa || '';
+  $('#profile-public').checked = state.user.profilePublic !== false;
+  $('#library-public').checked = state.user.libraryPublic === true;
+  $('#activity-public').checked = state.user.showActivity !== false;
   $('#profile-dialog').showModal()
 }
 $('#profile-form').onsubmit = async e => {
   e.preventDefault();
   try {
-    const d = await api('/api/me', { method: 'PATCH', body: JSON.stringify({ username: $('#profile-username').value, bio: $('#profile-bio').value, avatar: $('#profile-avatar').value }) });
+    const d = await api('/api/me', { method: 'PATCH', body: JSON.stringify({ username: $('#profile-username').value, displayName: $('#profile-display-name').value, bio: $('#profile-bio').value, avatar: $('#profile-avatar').value, banner: $('#profile-banner').value, favoriteAnime: $('#profile-favorite-anime').value, favoriteManhwa: $('#profile-favorite-manhwa').value, profilePublic: $('#profile-public').checked, libraryPublic: $('#library-public').checked, showActivity: $('#activity-public').checked }) });
     state.user = d.user;
+    if (state.view === 'profile' && state.profileId === state.user.id) await loadPlatformView('profile', state);
     $('#profile-dialog').close();
     render();
-    toast('Profile saved')
+    toast(d.warning || 'Profile saved')
   } catch (err) {
     toast(err.message)
   }
@@ -423,11 +463,49 @@ function exportData() {
   a.click();
   URL.revokeObjectURL(a.href)
 }
+function exportCsv() {
+  const fields = ['title', 'media', 'status', 'year', 'creator', 'rating', 'progress', 'total', 'genres', 'tags', 'favorite', 'review', 'review_spoiler', 'notes', 'notes_spoiler'];
+  const cell = value => {
+    let text = Array.isArray(value) ? value.join('|') : String(value ?? '');
+    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+    return `"${text.replace(/"/g, '""')}"`;
+  };
+  const rows = [fields, ...state.entries.map(entry => fields.map(field => entry[field]))];
+  const csv = rows.map(row => row.map(cell).join(',')).join('\r\n');
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  link.download = 'aurelis-archive-library.csv';
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+function parseCsv(text) {
+  const rows = [];
+  let row = [], cell = '', quoted = false;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (quoted && char === '"' && text[index + 1] === '"') { cell += '"'; index++; }
+    else if (char === '"') quoted = !quoted;
+    else if (!quoted && char === ',') { row.push(cell); cell = ''; }
+    else if (!quoted && (char === '\n' || char === '\r')) {
+      if (char === '\r' && text[index + 1] === '\n') index++;
+      row.push(cell); rows.push(row); row = []; cell = '';
+    } else cell += char;
+  }
+  if (quoted) throw new Error('This CSV has an unfinished quoted field.');
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  const [headers, ...records] = rows;
+  if (!headers?.length || !headers.includes('title')) throw new Error('The CSV needs a title column.');
+  return records.filter(record => record.some(Boolean)).map(record => Object.fromEntries(headers.map((header, index) => [header.trim(), record[index] || ''])));
+}
+$('#export-csv').onclick = exportCsv;
 $('#import-data').onchange = async e => {
   const f = e.target.files[0];
   if (!f) return;
   try {
-    const data = JSON.parse(await f.text());
+    const fileText = await f.text();
+    const data = f.name.toLowerCase().endsWith('.csv')
+      ? { entries: parseCsv(fileText).map(row => ({ ...row, year: row.year ? Number(row.year) : null, rating: row.rating ? Number(row.rating) : null, progress: row.progress ? Number(row.progress) : 0, total: row.total ? Number(row.total) : null, genres: row.genres ? row.genres.split('|').map(item => item.trim()).filter(Boolean) : [], tags: row.tags ? row.tags.split('|').map(item => item.trim()).filter(Boolean) : [], favorite: row.favorite === true || row.favorite === 'true', review_spoiler: row.review_spoiler === true || row.review_spoiler === 'true', notes_spoiler: row.notes_spoiler === true || row.notes_spoiler === 'true' })) }
+      : JSON.parse(fileText);
     if (!Array.isArray(data.entries)) throw new Error('This file does not contain an Aurelis Archive library.');
     let count = 0;
     for (const x of data.entries) {
@@ -576,14 +654,19 @@ function render() {
   $('#avatar-mini').innerHTML = av ? `<img src="${esc(av)}" alt="" style="width:100%;height:100%;border-radius:50%;object-fit:cover">` : esc(state.user.username[0].toUpperCase());
   $('#settings-open-top').textContent = state.user.username[0].toUpperCase();
   $('#library-count').textContent = state.entries.length;
+  const unreadNotifications = state.notifications.filter(item => !item.read).length;
+  $('#notification-count').textContent = unreadNotifications;
+  $('#notification-count').classList.toggle('hidden', unreadNotifications === 0);
 
-  const labels = { dashboard: 'Overview', library: 'My library', anime: 'Anime', manhwa: 'Manhwa', current: 'In progress', completed: 'Completed', planning: 'Want to explore', favorites: 'Favorites', collections: 'Collections', statistics: 'Statistics', detail: state.detail?.title || 'Title' };
+  const labels = { dashboard: 'Overview', library: 'My library', anime: 'Anime', manhwa: 'Manhwa', current: 'In progress', completed: 'Completed', planning: 'Want to explore', favorites: 'Favorites', collections: 'Collections', statistics: 'Statistics', community: 'Community', discover: 'Discover', notifications: 'Notifications', profile: 'My profile', admin: 'Admin center', detail: state.detail?.title || 'Title' };
 
   $('#view-label').textContent = labels[state.view] || 'Collections';
   $$('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
   $('#global-search').value = state.query;
+  $('#admin-nav').classList.toggle('hidden', !state.user.admin && String(state.user.email || '').toLowerCase() !== 'aravraina09@gmail.com');
 
-  const out = state.view === 'dashboard' ? dashboard() : state.view === 'statistics' ? statistics() : state.view === 'collections' ? state.collection ? collectionDetail(state.collection) : collectionsView() : state.view === 'detail' ? detailView(state.detail) : libraryView();
+  const isPlatform = ['community', 'discover', 'profile', 'notifications', 'admin'].includes(state.view);
+  const out = isPlatform ? platformView(state) : state.view === 'dashboard' ? dashboard() : state.view === 'statistics' ? statistics() : state.view === 'collections' ? state.collection ? collectionDetail(state.collection) : collectionsView() : state.view === 'detail' ? detailView(state.detail) : libraryView();
 
   const content = $('#content');
   content.classList.remove('page-enter');

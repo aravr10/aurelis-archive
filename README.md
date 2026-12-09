@@ -1,34 +1,45 @@
 # Aurelis Archive
 
-A private anime and manhwa journal with a cinematic dark interface. The static frontend is deployed through GitHub Pages. Firebase Authentication and Cloud Firestore provide accounts and private, cross-device libraries. AniList supplies searchable title metadata.
+Aurelis Archive is a personal anime and manhwa library with a dark, artwork-led interface. Firebase Authentication and Cloud Firestore keep accounts and libraries in sync. AniList provides searchable title metadata.
 
-## Firebase setup
+## Firebase project
 
-The Firebase project `aurelis-archive` is connected and ready to use:
+The web app is configured for the Firebase project `aurelis-archive`. Firestore is in Toronto (`northamerica-northeast2`); Email/Password and Google sign-in are enabled. The public web app configuration lives in [`public/firebase-config.js`](public/firebase-config.js). Firebase web API keys identify the project and are expected in a browser app. Never commit service-account files, Admin SDK credentials, or other private keys.
 
-- Email/password and Google sign-in are enabled.
-- `aravr10.github.io` is authorized for OAuth sign-in.
-- Cloud Firestore uses the Toronto (`northamerica-northeast2`) region and the owner-only rules in [`firestore.rules`](firestore.rules).
-- The project's Firebase web configuration is in [`public/firebase-config.js`](public/firebase-config.js). These browser values are public by design; never put Admin SDK credentials or service-account JSON in this repository.
+The app's personal library and basic email/Google authentication work on Firebase Spark. Community actions, username reservations and sign-in, public library sync, notifications, report handling, and the admin console use Cloud Functions. Firebase currently requires the **Blaze** plan to deploy Cloud Functions. This repository is prepared for that deployment, but billing has not been changed and those functions are not live yet. The app keeps basic library and email authentication available before deployment; social and admin actions require the functions to be deployed.
 
-The project currently uses Firebase's Spark no-cost plan. Running `npm start` on localhost continues to use the existing SQLite backend; Pages uses Firebase Authentication and Firestore.
+### Deploy Firebase rules, indexes, and functions
 
-## GitHub Pages deployment
+From the repository root, after enabling Blaze in Firebase Console:
 
-The workflow at `.github/workflows/deploy-pages.yml` builds and deploys on every push to `main`. GitHub Pages is configured to use **GitHub Actions** and publishes the site at:
+1. Install the Firebase CLI and sign in with the Google account that owns the project.
+2. Install the Functions packages with `npm install --prefix functions`.
+3. Create `functions/.env.aurelis-archive` (this file is git-ignored) containing `FIREBASE_WEB_API_KEY=` followed by the web API key from `public/firebase-config.js`. This lets the username sign-in function validate passwords with Firebase Authentication.
+4. Deploy with `firebase deploy --only firestore:rules,firestore:indexes,functions --project aurelis-archive`.
+5. Sign into the app with the verified Google account `aravraina09@gmail.com`, open **Admin center**, and choose **Initialize administrator role**. The server verifies this exact email before assigning the Firebase custom claim. Sign out and back in if the browser does not refresh the claim.
 
-`https://aravr10.github.io/aurelis-archive/`
+The administrator role is a Firebase Auth custom claim set only by the Admin SDK. Browser-side email checks only decide whether to show the initialization prompt; every privileged operation is checked again by the server and written to `adminAudit`.
 
-This is a project site, so static assets use relative paths and the app keeps page navigation in the URL hash. Reloading a selected page restores that view. GitHub Pages sites are public even when their source repository is private. GitHub Pages also advises against using Pages for sensitive transactions such as sending passwords; for a production login site, Firebase Hosting is the safer hosting choice. See [GitHub Pages limits](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits). Private-repository Pages hosting requires GitHub Pro, Team, or Enterprise; GitHub Free supports Pages from public repositories.
+### Community data and privacy
 
-## Accounts and data
+- Private profiles, entries, collections, follows, blocks, and notifications live under `users/{uid}`.
+- The public directory reads `publicProfiles/{uid}` documents, which intentionally omit email addresses.
+- Public library copies live under `publicLibrary/{uid}` and are generated from a safe field allowlist. Personal notes are never copied there.
+- Posts, comments, reactions, announcements, reports, and activity are stored in separate Firestore collections. Callable Functions handle rate-limited writes and moderation actions.
+- [`firestore.rules`](firestore.rules) denies client writes to privileged records and restricts private user data to its owner. Deploy these rules before enabling the community UI for other users.
 
-- Register with an email, display name, and password, or use Google sign-in.
-- Password reset uses Firebase Authentication's email flow.
-- Firestore stores profiles, titles, progress, ratings, reviews, tags, favorites, and collections under `users/{uid}`. The supplied security rules restrict each account to its own document paths.
-- To move an existing local library, run `npm start` while `public/firebase-config.js` is blank, sign into the local SQLite account, and use **Profile & data → Export library JSON**. After configuring Firebase and deploying, create a Firebase account and use **Import JSON**. Library entries and collections migrate; local usernames and password hashes do not, so create a Firebase account for each person first.
-- The AniList search calls its public GraphQL API directly from the browser. If search is unavailable, titles can still be entered manually.
+## GitHub Pages
+
+The workflow at `.github/workflows/deploy-pages.yml` builds and deploys on pushes to `main`. The website is published at:
+
+[`https://aravr10.github.io/aurelis-archive/`](https://aravr10.github.io/aurelis-archive/)
+
+GitHub Pages publishes the static frontend only; it does not deploy Firebase Functions. The Pages site is public even when its source repository is private. For password based production sign-in, Firebase Hosting is the safer deployment choice because GitHub Pages is static hosting.
 
 ## Local development
 
-Install Node.js 22 or newer. `npm run build` copies the static frontend to `dist/`; `npm start` serves the site locally. On localhost, the original SQLite server remains available as a fallback. The Pages workflow publishes only `dist/`, so no traditional backend server is deployed.
+Use Node.js 22 or newer. Run `npm run build` to create `dist/`; `npm start` starts the existing local SQLite server. The Pages build copies `public/` to `dist/` and writes `.nojekyll`.
+
+## Library migration
+
+Use **Profile & data → Export library JSON** on the old install, sign into the Firebase account that should own the imported data, and use **Import JSON**. Entries and collections are imported; local password hashes are not migrated.
