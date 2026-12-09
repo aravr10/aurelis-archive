@@ -2,21 +2,20 @@
 
 A private anime and manhwa journal with a cinematic dark interface. The static frontend is deployed through GitHub Pages. Firebase Authentication and Cloud Firestore provide accounts and private, cross-device libraries. AniList supplies searchable title metadata.
 
-## Configure Firebase once
+## Firebase setup
 
-1. Create a project in the [Firebase console](https://console.firebase.google.com/).
-2. In **Project settings → General**, add a **Web app** and copy its Firebase configuration.
-3. Put the `apiKey`, `authDomain`, `projectId`, and `appId` values into `public/firebase-config.js`. Firebase's web configuration is visible to site visitors by design; it is not a service-account key. Never put Admin SDK credentials or service-account JSON in this repository.
-4. In **Authentication → Sign-in method**, enable **Email/Password**. Enable **Google** too if you want Google sign-in.
-5. In **Authentication → Settings → Authorized domains**, add `aravr10.github.io` (and the hostname of any custom domain). The repository subpath is not part of this domain.
-6. In **Firestore Database**, create a database, then publish the rules in [`firestore.rules`](firestore.rules) from the Firestore **Rules** tab.
-7. Commit and push the real web configuration in `public/firebase-config.js`. The GitHub Actions build needs no Firebase secret because these browser configuration values are public.
+The Firebase project `aurelis-archive` is connected and ready to use:
 
-Until the Firebase values and Firestore rules are configured, the GitHub Pages site deploys but cloud sign-in and library storage stay disabled with a setup message. Running `npm start` on localhost continues to use the existing SQLite backend when Firebase is not configured.
+- Email/password and Google sign-in are enabled.
+- `aravr10.github.io` is authorized for OAuth sign-in.
+- Cloud Firestore uses the Toronto (`northamerica-northeast2`) region and the owner-only rules in [`firestore.rules`](firestore.rules).
+- The project's Firebase web configuration is in [`public/firebase-config.js`](public/firebase-config.js). These browser values are public by design; never put Admin SDK credentials or service-account JSON in this repository.
+
+The project currently uses Firebase's Spark no-cost plan. Running `npm start` on localhost continues to use the existing SQLite backend; Pages uses Firebase Authentication and Firestore.
 
 ## GitHub Pages deployment
 
-The workflow at `.github/workflows/deploy-pages.yml` builds and deploys on every push to `main`. In the repository, open **Settings → Pages** and choose **GitHub Actions** as the build and deployment source. The first successful workflow run publishes the site at:
+The workflow at `.github/workflows/deploy-pages.yml` builds and deploys on every push to `main`. GitHub Pages is configured to use **GitHub Actions** and publishes the site at:
 
 `https://aravr10.github.io/aurelis-archive/`
 
