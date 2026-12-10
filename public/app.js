@@ -1,5 +1,5 @@
 import { api, firebaseReady, firebaseSetupError, resetPassword, signInWithGoogle, usingLocalBackend, waitForAuth } from './backend.js';
-import { handlePlatformChange, handlePlatformClick, handlePlatformSubmit, loadPlatformView, platformView } from './platform.js';
+import { handlePlatformChange, handlePlatformClick, handlePlatformSubmit, loadPlatformView, platformView } from './platform.js?v=1b966a6';
 
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 const state = { user: null, entries: [], collections: [], platform: {}, notifications: [], view: 'dashboard', query: '', sort: 'updated', filterStatus: 'all', filterMedia: 'all', filterTag: '', detail: null, editId: null, authMode: 'signin', surpriseMedia: 'all', surpriseGenre: 'all', surpriseMinimum: 0, surpriseSeen: [] };
