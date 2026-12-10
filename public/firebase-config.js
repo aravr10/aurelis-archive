@@ -5,5 +5,8 @@ export const firebaseConfig = {
   apiKey: "AIzaSyD-zZWm2SEpwpavyzd1a8GZeJJrVIkVLg8",
   authDomain: "aurelis-archive.firebaseapp.com",
   projectId: "aurelis-archive",
-  appId: "1:912473158366:web:2c37741c157d234517484f"
+  storageBucket: "aurelis-archive.firebasestorage.app",
+  messagingSenderId: "912473158366",
+  appId: "1:912473158366:web:2c37741c157d234517484f",
+  measurementId: "G-L2FYLVF042"
 };
