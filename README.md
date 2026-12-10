@@ -15,10 +15,16 @@ From the repository root, after enabling Blaze in Firebase Console:
 1. Install the Firebase CLI and sign in with the Google account that owns the project.
 2. Install the Functions packages with `npm install --prefix functions`.
 3. Create `functions/.env.aurelis-archive` (this file is git-ignored) containing `FIREBASE_WEB_API_KEY=` followed by the web API key from `public/firebase-config.js`. This lets the username sign-in function validate passwords with Firebase Authentication.
-4. Deploy with `firebase deploy --only firestore:rules,firestore:indexes,functions --project aurelis-archive`.
-5. Sign into the app with the verified Google account `aravraina09@gmail.com`, open **Admin center**, and choose **Initialize administrator role**. The server verifies this exact email before assigning the Firebase custom claim. Sign out and back in if the browser does not refresh the claim.
+4. Deploy with `firebase deploy --only firestore:rules,firestore:indexes,storage,functions --project aurelis-archive`.
+5. Enable **Firebase Storage** in Firebase Console (if not already enabled) so profile picture and custom cover uploads work; confirm `storageBucket` in `public/firebase-config.js` matches your Storage bucket name.
+6. Sign into the app with the verified Google account `aravraina09@gmail.com`, open **Admin center**, and choose **Initialize administrator role**. The server verifies this exact email before assigning the Firebase custom claim. Sign out and back in if the browser does not refresh the claim.
 
 The administrator role is a Firebase Auth custom claim set only by the Admin SDK. Browser-side email checks only decide whether to show the initialization prompt; every privileged operation is checked again by the server and written to `adminAudit`.
+
+### Granting or auditing administrator privileges
+
+- **Grant admin to another person:** Sign in as the designated administrator (`aravraina09@gmail.com`), open **Admin center**, and run `grantadmin <username-or-email>` in the Admin Console (or revoke with `revokeadmin <username-or-email>`). Previous custom claims are snapshotted in `adminAudit`, and the recipient must sign out and back in to refresh their ID token.
+- **Dry-run audit of admin claims:** Run `auditadmins` in the Admin Console (or click **Run admin permissions dry-run** under Overview & Audit) to inspect all accounts currently holding `admin: true` without modifying any account. If unexpected admin accounts exist, explicitly review the dry-run snapshot before running `reconcileAdmins` with `confirm: true`.
 
 ### Community data and privacy
 

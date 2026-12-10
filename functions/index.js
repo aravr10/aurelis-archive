@@ -17,7 +17,10 @@ const userRef = uid => db.doc(`users/${uid}`);
 const publicRef = uid => db.doc(`publicProfiles/${uid}`);
 const usernameRef = name => db.doc(`usernames/${name.toLowerCase()}`);
 const displayNameRef = name => db.doc(`displayNames/${name.normalize('NFKC').toLowerCase()}`);
-const RESERVED_NAMES = new Set(['admin', 'administrator', 'aurelis', 'moderator', 'support', 'system', 'root', 'help', 'anonymous']);
+const RESERVED_NAMES = new Set([
+  'admin', 'administrator', 'aurelis', 'moderator', 'mod',
+  'support', 'system', 'root', 'help', 'anonymous', 'staff', 'official'
+]);
 
 async function requireUser(request) {
   if (!request.auth?.uid) throw new HttpsError('unauthenticated', 'Sign in to continue.');
@@ -61,10 +64,36 @@ function safePublicEntry(entry) {
   return {
     title: entry.title || '', media: entry.media || 'anime', status: entry.status || 'planning',
     cover: entry.cover || '', description: entry.description || '', year: entry.year ?? null,
-    creator: entry.creator || '', genres: entry.genres || [], rating: entry.rating ?? null,
+    creator: entry.creator || '', publishers: entry.publishers || '', release_status: entry.release_status || '',
+    genres: Array.isArray(entry.genres) ? entry.genres : [], rating: entry.rating ?? null,
     progress: entry.progress || 0, total: entry.total ?? null, favorite: entry.favorite === true,
     review: entry.review || '', review_spoiler: entry.review_spoiler === true,
-    updated_at: entry.updated_at || now()
+    external_id: entry.external_id || '', updated_at: entry.updated_at || now()
+  };
+}
+
+function computeReaderSummary(entries) {
+  const animeCompleted = entries.filter(e => e.media === 'anime' && e.status === 'completed').length;
+  const manhwaCompleted = entries.filter(e => e.media === 'manhwa' && e.status === 'completed').length;
+  const chaptersRead = entries.filter(e => e.media === 'manhwa').reduce((sum, e) => sum + (Number(e.progress) || 0), 0);
+  const episodesWatched = entries.filter(e => e.media === 'anime').reduce((sum, e) => sum + (Number(e.progress) || 0), 0);
+  const genreCounts = {};
+  for (const e of entries) {
+    const weight = (e.favorite ? 2 : 1) + (Number(e.rating) >= 8 ? 1 : 0);
+    for (const g of (Array.isArray(e.genres) ? e.genres : [])) {
+      genreCounts[g] = (genreCounts[g] || 0) + weight;
+    }
+  }
+  const favoriteGenres = Object.entries(genreCounts).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([g]) => g);
+  const topRated = entries
+    .filter(e => e.rating != null)
+    .sort((a, b) => Number(b.rating) - Number(a.rating))
+    .slice(0, 3)
+    .map(e => ({ title: e.title || '', media: e.media || 'anime', rating: Number(e.rating), cover: e.cover || '' }));
+  return {
+    stats: { animeCompleted, manhwaCompleted, chaptersRead, episodesWatched, totalCompleted: animeCompleted + manhwaCompleted },
+    favoriteGenres,
+    topRated
   };
 }
 
@@ -72,16 +101,119 @@ async function syncPublicLibrary(uid, shared) {
   const destination = db.doc(`publicLibrary/${uid}`);
   if (!shared) {
     await db.recursiveDelete(destination);
+    await publicRef(uid).set({ stats: FieldValue.delete(), favoriteGenres: FieldValue.delete(), topRated: FieldValue.delete() }, { merge: true }).catch(() => {});
     return;
   }
   const [entries, collections] = await Promise.all([
     db.collection(`users/${uid}/entries`).get(),
     db.collection(`users/${uid}/collections`).where('isPublic', '==', true).get()
   ]);
+  const summary = computeReaderSummary(entries.docs.map(d => d.data()));
   await Promise.all([
     ...entries.docs.map(item => db.doc(`publicLibrary/${uid}/entries/${item.id}`).set(safePublicEntry(item.data()))),
-    ...collections.docs.map(item => db.doc(`publicLibrary/${uid}/collections/${item.id}`).set({ name: item.get('name') || '', description: clean(item.get('description'), 500), entry_ids: item.get('entry_ids') || [], updatedAt: now() }))
+    ...collections.docs.map(item => db.doc(`publicLibrary/${uid}/collections/${item.id}`).set({
+      name: item.get('name') || '',
+      description: clean(item.get('description'), 500),
+      entry_ids: item.get('entry_ids') || [],
+      position: item.get('position') || 0,
+      updatedAt: now()
+    })),
+    publicRef(uid).set(summary, { merge: true })
   ]);
+}
+
+async function syncAuthorReferences(uid, username, avatar) {
+  const [postsSnap, commentsSnap, activitySnap] = await Promise.all([
+    db.collection('posts').where('authorId', '==', uid).limit(200).get(),
+    db.collectionGroup('comments').where('authorId', '==', uid).limit(300).get(),
+    db.collection('activity').where('uid', '==', uid).limit(100).get()
+  ]);
+  const ops = [];
+  for (const docSnap of postsSnap.docs) ops.push({ ref: docSnap.ref, data: { authorName: username, authorAvatar: avatar } });
+  for (const docSnap of commentsSnap.docs) ops.push({ ref: docSnap.ref, data: { authorName: username, authorAvatar: avatar } });
+  for (const docSnap of activitySnap.docs) ops.push({ ref: docSnap.ref, data: { username } });
+  for (let i = 0; i < ops.length; i += 400) {
+    const batch = db.batch();
+    for (const op of ops.slice(i, i + 400)) batch.update(op.ref, op.data);
+    await batch.commit();
+  }
+}
+
+async function commitProfileSave(user, input) {
+  const username = clean(input.username, 24);
+  const displayName = clean(input.displayName, 48) || username;
+  if (!USERNAME.test(username)) {
+    throw new HttpsError('invalid-argument', 'Choose a valid username (3–24 letters, numbers, underscores, or hyphens).');
+  }
+  if (displayName.length < 2 || /[\u0000-\u001f]/.test(displayName)) {
+    throw new HttpsError('invalid-argument', 'Display name must contain 2–48 readable characters.');
+  }
+  const usernameKey = username.toLowerCase();
+  const displayNameKey = displayName.normalize('NFKC').toLowerCase();
+  if (RESERVED_NAMES.has(usernameKey) || RESERVED_NAMES.has(displayNameKey)) {
+    throw new HttpsError('invalid-argument', 'That name is reserved. Choose another.');
+  }
+  const values = {
+    displayName,
+    bio: clean(input.bio, 500),
+    avatar: clean(input.avatar, 1500),
+    banner: clean(input.banner, 2000),
+    favoriteAnime: clean(input.favoriteAnime, 200),
+    favoriteManhwa: clean(input.favoriteManhwa, 200),
+    profilePublic: input.profilePublic !== false,
+    libraryPublic: input.libraryPublic === true,
+    showActivity: input.showActivity !== false,
+    updatedAt: now()
+  };
+  for (const [media, title] of [['anime', values.favoriteAnime], ['manhwa', values.favoriteManhwa]]) {
+    if (!title) continue;
+    const favorite = await db.collection(`users/${user.uid}/entries`).where('media', '==', media).where('title', '==', title).limit(1).get();
+    if (favorite.empty) throw new HttpsError('failed-precondition', `Favorite ${media} must be selected from your library.`);
+  }
+  const nameRef = usernameRef(usernameKey);
+  const displayRef = displayNameRef(displayNameKey);
+  let oldUsername = '';
+  let oldAvatar = '';
+  await db.runTransaction(async tx => {
+    const [nameReservation, displayReservation, oldProfile] = await Promise.all([
+      tx.get(nameRef), tx.get(displayRef), tx.get(user.ref)
+    ]);
+    if (nameReservation.exists && nameReservation.get('uid') !== user.uid) {
+      throw new HttpsError('already-exists', 'That username is already taken.');
+    }
+    if (displayReservation.exists && displayReservation.get('uid') !== user.uid) {
+      throw new HttpsError('already-exists', 'That display name is already taken.');
+    }
+    oldUsername = oldProfile.get('username') || '';
+    oldAvatar = oldProfile.get('avatar') || '';
+    const oldName = oldProfile.get('usernameKey');
+    const oldDisplay = oldProfile.get('displayNameKey');
+    if (oldName && oldName !== usernameKey) {
+      const ref = usernameRef(oldName);
+      const reservation = await tx.get(ref);
+      if (reservation.get('uid') === user.uid) tx.delete(ref);
+    }
+    if (oldDisplay && oldDisplay !== displayNameKey) {
+      const ref = displayNameRef(oldDisplay);
+      const reservation = await tx.get(ref);
+      if (reservation.get('uid') === user.uid) tx.delete(ref);
+    }
+    tx.set(nameRef, { uid: user.uid, createdAt: FieldValue.serverTimestamp() });
+    tx.set(displayRef, { uid: user.uid, createdAt: FieldValue.serverTimestamp() });
+    tx.set(user.ref, {
+      username, usernameKey, displayName, displayNameKey,
+      email: user.token.email || '', ...values
+    }, { merge: true });
+    tx.set(publicRef(user.uid), {
+      uid: user.uid, username, usernameKey, ...values
+    }, { merge: true });
+  });
+  await auth.updateUser(user.uid, { displayName }).catch(() => {});
+  if (oldUsername !== username || oldAvatar !== values.avatar) {
+    await syncAuthorReferences(user.uid, username, values.avatar).catch(() => {});
+  }
+  await syncPublicLibrary(user.uid, values.libraryPublic);
+  return { id: user.uid, username, usernameKey, displayNameKey, email: user.token.email || '', ...values };
 }
 
 export const claimUsername = onCall({ region: REGION }, async request => {
@@ -89,9 +221,11 @@ export const claimUsername = onCall({ region: REGION }, async request => {
   const name = clean(request.data?.username, 24);
   const displayName = clean(request.data?.displayName, 48) || name;
   if (!USERNAME.test(name)) throw new HttpsError('invalid-argument', 'Use 3–24 letters, numbers, underscores, or hyphens.');
-  const displayKey = displayName.normalize('NFKC').toLowerCase();
-  if (displayName.length < 2 || /[\u0000-\u001f]/.test(displayName) || RESERVED_NAMES.has(displayKey)) throw new HttpsError('invalid-argument', 'Choose a different display name.');
   const key = name.toLowerCase();
+  const displayKey = displayName.normalize('NFKC').toLowerCase();
+  if (displayName.length < 2 || /[\u0000-\u001f]/.test(displayName) || RESERVED_NAMES.has(key) || RESERVED_NAMES.has(displayKey)) {
+    throw new HttpsError('invalid-argument', 'That name is reserved or invalid. Choose another.');
+  }
   const desiredRef = usernameRef(key);
   const desiredDisplayRef = displayNameRef(displayName);
   const profile = user.ref;
@@ -116,74 +250,34 @@ export const claimUsername = onCall({ region: REGION }, async request => {
     tx.set(desiredRef, { uid: user.uid, createdAt: FieldValue.serverTimestamp() });
     tx.set(desiredDisplayRef, { uid: user.uid, createdAt: FieldValue.serverTimestamp() });
     tx.set(profile, { username: name, usernameKey: key, displayName, displayNameKey: displayKey, email: user.token.email || '' }, { merge: true });
-    tx.set(publicProfile, { uid: user.uid, username: name, displayName, avatar: oldProfile.get('avatar') || '', bio: oldProfile.get('bio') || '', profilePublic: oldProfile.get('profilePublic') !== false, libraryPublic: oldProfile.get('libraryPublic') === true, showActivity: oldProfile.get('showActivity') !== false, updatedAt: now() }, { merge: true });
+    tx.set(publicProfile, {
+      uid: user.uid, username: name, usernameKey: key, displayName,
+      avatar: oldProfile.get('avatar') || '', bio: oldProfile.get('bio') || '',
+      profilePublic: oldProfile.get('profilePublic') !== false,
+      libraryPublic: oldProfile.get('libraryPublic') === true,
+      showActivity: oldProfile.get('showActivity') !== false,
+      updatedAt: now()
+    }, { merge: true });
   });
-  return { username: name };
+  await auth.updateUser(user.uid, { displayName }).catch(() => {});
+  return { username: name, displayName };
 });
 
 export const updatePublicProfile = onCall({ region: REGION }, async request => {
   const user = await requireUser(request);
-  const input = request.data || {};
-  const displayName = clean(input.displayName, 48) || user.data.username || 'Reader';
-  const bio = clean(input.bio, 500);
-  const avatar = clean(input.avatar, 1500);
-  const banner = clean(input.banner, 2000);
-  const favoriteAnime = clean(input.favoriteAnime, 100);
-  const favoriteManhwa = clean(input.favoriteManhwa, 100);
-  const profilePublic = input.profilePublic !== false;
-  const libraryPublic = input.libraryPublic === true;
-  const showActivity = input.showActivity !== false;
-  const values = { displayName, bio, avatar, banner, favoriteAnime, favoriteManhwa, profilePublic, libraryPublic, showActivity, updatedAt: now() };
-  await user.ref.set(values, { merge: true });
-  await publicRef(user.uid).set({ uid: user.uid, username: user.data.username || 'Reader', ...values }, { merge: true });
-  await syncPublicLibrary(user.uid, libraryPublic);
-  return { profile: values };
+  const input = {
+    username: request.data?.username || user.data.username,
+    displayName: request.data?.displayName || user.data.displayName || user.data.username,
+    ...request.data
+  };
+  const profile = await commitProfileSave(user, input);
+  return { profile };
 });
 
 export const saveProfile = onCall({ region: REGION }, async request => {
   const user = await requireUser(request);
-  const input = request.data || {};
-  const username = clean(input.username, 24);
-  const displayName = clean(input.displayName, 48);
-  if (!USERNAME.test(username)) throw new HttpsError('invalid-argument', 'Choose a valid username (3–24 letters, numbers, underscores, or hyphens).');
-  if (displayName.length < 2 || /[\u0000-\u001f]/.test(displayName)) throw new HttpsError('invalid-argument', 'Display name must contain 2–48 readable characters.');
-  const usernameKey = username.toLowerCase();
-  const displayNameKey = displayName.normalize('NFKC').toLowerCase();
-  if (RESERVED_NAMES.has(usernameKey) || RESERVED_NAMES.has(displayNameKey)) throw new HttpsError('invalid-argument', 'That name is reserved. Choose another.');
-  const values = {
-    displayName, bio: clean(input.bio, 500), avatar: clean(input.avatar, 1500),
-    banner: clean(input.banner, 2000), favoriteAnime: clean(input.favoriteAnime, 100),
-    favoriteManhwa: clean(input.favoriteManhwa, 100), profilePublic: input.profilePublic !== false,
-    libraryPublic: input.libraryPublic === true, showActivity: input.showActivity !== false, updatedAt: now()
-  };
-  for (const [media, title] of [['anime', values.favoriteAnime], ['manhwa', values.favoriteManhwa]]) {
-    if (!title) continue;
-    const favorite = await db.collection(`users/${user.uid}/entries`).where('media', '==', media).where('title', '==', title).limit(1).get();
-    if (favorite.empty) throw new HttpsError('failed-precondition', `Favorite ${media} must be selected from your library.`);
-  }
-  const nameRef = usernameRef(usernameKey);
-  const displayRef = displayNameRef(displayNameKey);
-  await db.runTransaction(async tx => {
-    const [nameReservation, displayReservation, oldProfile] = await Promise.all([tx.get(nameRef), tx.get(displayRef), tx.get(user.ref)]);
-    if (nameReservation.exists && nameReservation.get('uid') !== user.uid) throw new HttpsError('already-exists', 'That username is already taken.');
-    if (displayReservation.exists && displayReservation.get('uid') !== user.uid) throw new HttpsError('already-exists', 'That display name is already taken.');
-    const oldName = oldProfile.get('usernameKey');
-    const oldDisplay = oldProfile.get('displayNameKey');
-    if (oldName && oldName !== usernameKey) {
-      const ref = usernameRef(oldName); const reservation = await tx.get(ref);
-      if (reservation.get('uid') === user.uid) tx.delete(ref);
-    }
-    if (oldDisplay && oldDisplay !== displayNameKey) {
-      const ref = displayNameRef(oldDisplay); const reservation = await tx.get(ref);
-      if (reservation.get('uid') === user.uid) tx.delete(ref);
-    }
-    tx.set(nameRef, { uid: user.uid, createdAt: FieldValue.serverTimestamp() });
-    tx.set(displayRef, { uid: user.uid, createdAt: FieldValue.serverTimestamp() });
-    tx.set(user.ref, { username, usernameKey, displayName, displayNameKey, email: user.token.email || '', ...values }, { merge: true });
-    tx.set(publicRef(user.uid), { uid: user.uid, username, ...values }, { merge: true });
-  });
-  await syncPublicLibrary(user.uid, values.libraryPublic);
-  return { profile: { id: user.uid, username, email: user.token.email || '', ...values } };
+  const profile = await commitProfileSave(user, request.data || {});
+  return { profile };
 });
 
 export const followUser = onCall({ region: REGION }, async request => {
@@ -198,17 +292,19 @@ export const followUser = onCall({ region: REGION }, async request => {
   const blockedRef = db.doc(`users/${targetId}/blocked/${actor.uid}`);
   let following = false;
   await db.runTransaction(async tx => {
-    const [current, blocked, actorProfile, targetProfile] = await Promise.all([tx.get(followingRef), tx.get(blockedRef), tx.get(publicRef(actor.uid)), tx.get(publicRef(targetId))]);
+    const [current, blocked, actorProfile, targetDoc] = await Promise.all([
+      tx.get(followingRef), tx.get(blockedRef), tx.get(publicRef(actor.uid)), tx.get(publicRef(targetId))
+    ]);
     if (blocked.exists) throw new HttpsError('permission-denied', 'This profile is not available.');
     if (current.exists) {
       tx.delete(followingRef); tx.delete(followerRef); following = false;
       tx.set(publicRef(actor.uid), { uid: actor.uid, followingCount: Math.max(0, (actorProfile.get('followingCount') || 0) - 1) }, { merge: true });
-      tx.set(publicRef(targetId), { uid: targetId, followerCount: Math.max(0, (targetProfile.get('followerCount') || 0) - 1) }, { merge: true });
+      tx.set(publicRef(targetId), { uid: targetId, followerCount: Math.max(0, (targetDoc.get('followerCount') || 0) - 1) }, { merge: true });
     } else {
       tx.set(followingRef, { uid: targetId, createdAt: now() });
       tx.set(followerRef, { uid: actor.uid, createdAt: now() }); following = true;
       tx.set(publicRef(actor.uid), { uid: actor.uid, followingCount: (actorProfile.get('followingCount') || 0) + 1 }, { merge: true });
-      tx.set(publicRef(targetId), { uid: targetId, followerCount: (targetProfile.get('followerCount') || 0) + 1 }, { merge: true });
+      tx.set(publicRef(targetId), { uid: targetId, followerCount: (targetDoc.get('followerCount') || 0) + 1 }, { merge: true });
     }
   });
   if (following) await writeNotification(targetId, 'follow', await actorFor(actor.uid, actor.token));
@@ -283,7 +379,9 @@ export const reportContent = onCall({ region: REGION }, async request => {
   const reason = clean(request.data?.reason, 40);
   const detail = clean(request.data?.detail, 1000);
   const postId = clean(request.data?.postId, 128);
-  if (!['post', 'comment', 'message', 'user'].includes(type) || !contentId || !['inappropriate', 'spam', 'harassment', 'impersonation', 'other'].includes(reason)) throw new HttpsError('invalid-argument', 'Choose a valid report reason.');
+  if (!['post', 'comment', 'message', 'user', 'metadata'].includes(type) || !contentId || !['inappropriate', 'spam', 'harassment', 'impersonation', 'incorrect-metadata', 'other'].includes(reason)) {
+    throw new HttpsError('invalid-argument', 'Choose a valid report reason.');
+  }
   let target;
   if (type === 'post') target = await db.doc(`posts/${contentId}`).get();
   if (type === 'comment') {
@@ -300,14 +398,21 @@ export const reportContent = onCall({ region: REGION }, async request => {
     target = message;
   }
   if (type === 'user') target = await publicRef(contentId).get();
-  if (!target?.exists || (type === 'user' && contentId === user.uid)) throw new HttpsError('not-found', 'That content is unavailable.');
-  if (type !== 'user' && (target.get('authorId') || target.get('senderId')) === user.uid) throw new HttpsError('failed-precondition', 'You cannot report your own content.');
+  if (type !== 'metadata') {
+    if (!target?.exists || (type === 'user' && contentId === user.uid)) throw new HttpsError('not-found', 'That content is unavailable.');
+    if (type !== 'user' && (target.get('authorId') || target.get('senderId')) === user.uid) throw new HttpsError('failed-precondition', 'You cannot report your own content.');
+  }
   const pending = db.collection('reports').where('reporterId', '==', user.uid).where('status', '==', 'pending').limit(5);
   const ref = db.collection('reports').doc();
   await db.runTransaction(async tx => {
     const recent = await tx.get(pending);
     if (recent.size >= 5) throw new HttpsError('resource-exhausted', 'You have several reports waiting for review.');
-    tx.create(ref, { contentType: type, contentId, postId, reason, detail, reporterId: user.uid, status: 'pending', createdAt: now(), reviewedAt: null, reviewedBy: null });
+    tx.create(ref, {
+      contentType: type, contentId, postId, reason, detail,
+      metadataTitle: clean(request.data?.title, 200),
+      sourceName: clean(request.data?.sourceName, 60),
+      reporterId: user.uid, status: 'pending', createdAt: now(), reviewedAt: null, reviewedBy: null
+    });
   });
   return { id: ref.id };
 });
@@ -351,13 +456,15 @@ export const blockUser = onCall({ region: REGION }, async request => {
   const exists = await blockRef.get();
   if (exists.exists) await blockRef.delete(); else {
     await db.runTransaction(async tx => {
-      const [currentFollowing, currentFollowedBy, actorProfile, targetProfile] = await Promise.all([tx.get(following), tx.get(followedBy), tx.get(publicRef(user.uid)), tx.get(publicRef(targetId))]);
+      const [currentFollowing, currentFollowedBy, actorProfile, targetDoc] = await Promise.all([
+        tx.get(following), tx.get(followedBy), tx.get(publicRef(user.uid)), tx.get(publicRef(targetId))
+      ]);
       tx.set(blockRef, { uid: targetId, createdAt: now() });
       tx.delete(following); tx.delete(follower); tx.delete(followedBy); tx.delete(myFollower);
       const actorFollowing = (actorProfile.get('followingCount') || 0) - (currentFollowing.exists ? 1 : 0);
       const actorFollowers = (actorProfile.get('followerCount') || 0) - (currentFollowedBy.exists ? 1 : 0);
-      const targetFollowing = (targetProfile.get('followingCount') || 0) - (currentFollowedBy.exists ? 1 : 0);
-      const targetFollowers = (targetProfile.get('followerCount') || 0) - (currentFollowing.exists ? 1 : 0);
+      const targetFollowing = (targetDoc.get('followingCount') || 0) - (currentFollowedBy.exists ? 1 : 0);
+      const targetFollowers = (targetDoc.get('followerCount') || 0) - (currentFollowing.exists ? 1 : 0);
       tx.set(publicRef(user.uid), { uid: user.uid, followingCount: Math.max(0, actorFollowing), followerCount: Math.max(0, actorFollowers) }, { merge: true });
       tx.set(publicRef(targetId), { uid: targetId, followingCount: Math.max(0, targetFollowing), followerCount: Math.max(0, targetFollowers) }, { merge: true });
     });
@@ -369,7 +476,13 @@ export const getManhwaRatings = onCall({ region: REGION, timeoutSeconds: 120 }, 
   await requireUser(request);
   const cacheRef = db.doc('platform/manhwaRatings');
   const cached = await cacheRef.get();
-  if (cached.exists && Number(cached.get('expiresAt') || 0) > Date.now()) return { rankings: cached.get('rankings') || [], priorMean: cached.get('priorMean') || 0 };
+  if (cached.exists && Number(cached.get('expiresAt') || 0) > Date.now()) {
+    return {
+      rankings: cached.get('rankings') || [],
+      priorMean: cached.get('priorMean') || 0,
+      minimumVotes: cached.get('minimumVotes') || 5
+    };
+  }
 
   const titles = new Map();
   let cursor = null;
@@ -381,13 +494,23 @@ export const getManhwaRatings = onCall({ region: REGION, timeoutSeconds: 120 }, 
     const page = await pageQuery.get();
     if (page.empty) break;
     for (const snapshot of page.docs) {
+      // Only aggregate publicLibrary entries once; avoid double-counting or leaking private library ratings.
+      if (snapshot.ref.parent.parent?.parent?.id !== 'publicLibrary') continue;
       const entry = snapshot.data();
       const score = Number(entry.rating);
       if (!Number.isFinite(score) || score < 0 || score > 10) continue;
       const normalized = clean(entry.title, 200).normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-      const key = entry.external_id ? `anilist-${clean(entry.external_id, 100)}` : `title-${normalized}`;
+      const key = entry.external_id ? `ext-${clean(entry.external_id, 100)}` : `title-${normalized}`;
       if (!key || key === 'title-') continue;
-      const record = titles.get(key) || { id: key, title: clean(entry.title, 200), cover: clean(entry.cover, 4000), genres: Array.isArray(entry.genres) ? entry.genres.slice(0, 20) : [], sum: 0, count: 0 };
+      const record = titles.get(key) || {
+        id: key,
+        external_id: clean(entry.external_id, 100),
+        title: clean(entry.title, 200),
+        cover: clean(entry.cover, 4000),
+        genres: Array.isArray(entry.genres) ? entry.genres.slice(0, 20) : [],
+        sum: 0,
+        count: 0
+      };
       record.sum += score;
       record.count += 1;
       titles.set(key, record);
@@ -398,15 +521,26 @@ export const getManhwaRatings = onCall({ region: REGION, timeoutSeconds: 120 }, 
     if (page.size < 500) break;
   }
   const priorMean = ratingCount ? ratingSum / ratingCount : 0;
-  const minimumVotes = 5;
+  const minimumVotes = ratingCount >= 25 ? 5 : Math.max(2, Math.ceil(ratingCount / 5) || 2);
   const rankings = [...titles.values()].map(item => ({
-    id: item.id, title: item.title, cover: item.cover, genres: item.genres,
+    id: item.id, external_id: item.external_id, title: item.title, cover: item.cover, genres: item.genres,
     averageRating: item.sum / item.count, ratingCount: item.count,
     weightedRating: (item.count / (item.count + minimumVotes)) * (item.sum / item.count) + (minimumVotes / (item.count + minimumVotes)) * priorMean
   })).sort((a, b) => b.weightedRating - a.weightedRating || b.ratingCount - a.ratingCount).slice(0, 200);
-  await cacheRef.set({ rankings, priorMean, expiresAt: Date.now() + 15 * 60 * 1000, updatedAt: now() });
-  return { rankings, priorMean };
+  await cacheRef.set({ rankings, priorMean, minimumVotes, expiresAt: Date.now() + 15 * 60 * 1000, updatedAt: now() });
+  return { rankings, priorMean, minimumVotes };
 });
+
+async function listAllAuthUsers() {
+  const all = [];
+  let pageToken;
+  do {
+    const page = await auth.listUsers(1000, pageToken);
+    all.push(...page.users);
+    pageToken = page.pageToken;
+  } while (pageToken);
+  return all;
+}
 
 export const adminCommand = onCall({ region: REGION, timeoutSeconds: 60 }, async request => {
   const admin = await requireUser(request);
@@ -422,23 +556,51 @@ export const adminCommand = onCall({ region: REGION, timeoutSeconds: 60 }, async
   try {
     switch (action) {
       case 'overview': {
-        const [users, posts, reports] = await Promise.all([auth.listUsers(1000), db.collection('posts').count().get(), db.collection('reports').where('status', '==', 'pending').count().get()]);
-        const [comments, anime, manhwa] = await Promise.all([
-          db.collectionGroup('comments').count().get(),
-          db.collectionGroup('entries').where('media', '==', 'anime').count().get(),
-          db.collectionGroup('entries').where('media', '==', 'manhwa').count().get()
+        const [users, posts, reports, comments] = await Promise.all([
+          listAllAuthUsers(),
+          db.collection('posts').count().get(),
+          db.collection('reports').where('status', '==', 'pending').count().get(),
+          db.collectionGroup('comments').count().get()
         ]);
-        const activeUsers = users.users.filter(user => !user.disabled).length;
-        return await finish({ users: users.users.length, activeUsers, posts: posts.data().count, comments: comments.data().count, anime: anime.data().count, manhwa: manhwa.data().count, pendingReports: reports.data().count });
+        let animeCount = 0;
+        let manhwaCount = 0;
+        let cursor = null;
+        while (true) {
+          let q = db.collectionGroup('entries').limit(500);
+          if (cursor) q = q.startAfter(cursor);
+          const page = await q.get();
+          if (page.empty) break;
+          for (const snap of page.docs) {
+            if (snap.ref.parent.parent?.parent?.id !== 'users') continue;
+            if (snap.get('media') === 'manhwa') manhwaCount += 1;
+            else animeCount += 1;
+          }
+          cursor = page.docs.at(-1);
+          if (page.size < 500) break;
+        }
+        const activeUsers = users.filter(user => !user.disabled).length;
+        return await finish({
+          users: users.length, activeUsers,
+          posts: posts.data().count, comments: comments.data().count,
+          anime: animeCount, manhwa: manhwaCount,
+          pendingReports: reports.data().count
+        });
       }
       case 'users': {
-        const result = await auth.listUsers(1000);
+        const allUsers = await listAllAuthUsers();
         const q = clean(payload.query, 100).toLowerCase();
-        const matches = result.users.filter(u => !q || u.email?.toLowerCase().includes(q) || u.displayName?.toLowerCase().includes(q) || u.uid === q).slice(0, 100);
-        const rows = await Promise.all(matches.map(async u => {
+        const enriched = await Promise.all(allUsers.map(async u => {
           const p = await userRef(u.uid).get();
-          return { uid: u.uid, email: u.email || '', username: p.get('username') || u.displayName || '', displayName: p.get('displayName') || u.displayName || '', createdAt: u.metadata.creationTime || '', disabled: u.disabled, status: p.get('accountStatus') || 'active', admin: u.customClaims?.admin === true };
+          return {
+            uid: u.uid, email: u.email || '',
+            username: p.get('username') || u.displayName || '',
+            displayName: p.get('displayName') || u.displayName || '',
+            createdAt: u.metadata.creationTime || '', disabled: u.disabled,
+            status: p.get('accountStatus') || 'active',
+            admin: u.customClaims?.admin === true
+          };
         }));
+        const rows = enriched.filter(u => !q || `${u.email} ${u.username} ${u.displayName} ${u.uid}`.toLowerCase().includes(q)).slice(0, 100);
         return await finish({ users: rows });
       }
       case 'user': {
@@ -462,10 +624,44 @@ export const adminCommand = onCall({ region: REGION, timeoutSeconds: 60 }, async
         const claims = { ...currentClaims };
         if (payload.grant === true) claims.admin = true;
         else delete claims.admin;
+        await db.collection('adminAudit').add({
+          type: 'permission-snapshot', targetUid: found.uid, targetEmail: found.email || '',
+          previousClaims: currentClaims, newClaims: claims, actorUid: admin.uid, createdAt: now()
+        });
         await auth.setCustomUserClaims(found.uid, claims);
         await auth.revokeRefreshTokens(found.uid);
         await userRef(found.uid).set({ role: payload.grant === true ? 'admin' : 'user', roleUpdatedAt: now(), roleUpdatedBy: admin.uid }, { merge: true });
         return await finish({ uid: found.uid, admin: payload.grant === true, refreshRequired: true });
+      }
+      case 'auditAdmins': {
+        const allUsers = await listAllAuthUsers();
+        const admins = allUsers
+          .filter(account => account.customClaims?.admin === true)
+          .map(account => ({
+            uid: account.uid,
+            email: account.email || '',
+            emailVerified: account.emailVerified === true,
+            designated: String(account.email || '').toLowerCase() === ADMIN_EMAIL,
+            customClaims: account.customClaims || {}
+          }));
+        return await finish({ dryRun: true, admins, unexpectedAdmins: admins.filter(a => !a.designated) });
+      }
+      case 'reconcileAdmins': {
+        const allUsers = await listAllAuthUsers();
+        const affected = allUsers.filter(account => account.customClaims?.admin === true && String(account.email || '').toLowerCase() !== ADMIN_EMAIL);
+        const snapshot = affected.map(a => ({ uid: a.uid, email: a.email || '', previousClaims: a.customClaims || {} }));
+        if (payload.confirm !== true) {
+          return await finish({ dryRun: true, count: snapshot.length, affected: snapshot, message: 'Pass confirm:true to revoke non-designated admin claims after reviewing this dry run.' });
+        }
+        await db.collection('adminAudit').add({ type: 'bulk-admin-snapshot', createdAt: now(), actorUid: admin.uid, snapshot });
+        for (const account of affected) {
+          const claims = { ...(account.customClaims || {}) };
+          delete claims.admin;
+          await auth.setCustomUserClaims(account.uid, claims);
+          await auth.revokeRefreshTokens(account.uid);
+          await userRef(account.uid).set({ role: 'user', roleUpdatedAt: now(), roleUpdatedBy: admin.uid }, { merge: true });
+        }
+        return await finish({ dryRun: false, revokedCount: affected.length, revokedUids: affected.map(a => a.uid) });
       }
       case 'deleteUser': {
         const found = await findUser(target);
@@ -476,6 +672,7 @@ export const adminCommand = onCall({ region: REGION, timeoutSeconds: 60 }, async
         if (key) await usernameRef(key).delete().catch(() => {});
         if (displayKey) await displayNameRef(displayKey).delete().catch(() => {});
         await publicRef(found.uid).delete().catch(() => {});
+        await db.recursiveDelete(db.doc(`publicLibrary/${found.uid}`)).catch(() => {});
         const userDoc = userRef(found.uid);
         await db.recursiveDelete(userDoc);
         const posts = await db.collection('posts').where('authorId', '==', found.uid).get();
@@ -503,9 +700,16 @@ export const adminCommand = onCall({ region: REGION, timeoutSeconds: 60 }, async
       case 'deleteComment': {
         const [postId, commentId] = target.split('/');
         if (!postId || !commentId) throw new HttpsError('invalid-argument', 'Use postId/commentId for this action.');
-        await db.doc(`posts/${postId}/comments/${commentId}`).delete();
-        await db.doc(`posts/${postId}`).update({ commentCount: FieldValue.increment(-1) });
-        return await finish({ id: target, deleted: true });
+        const commentRef = db.doc(`posts/${postId}/comments/${commentId}`);
+        const childSnap = await db.collection(`posts/${postId}/comments`).where('parentId', '==', commentId).get();
+        const deletedTotal = 1 + childSnap.size;
+        await Promise.all([commentRef.delete(), ...childSnap.docs.map(d => d.ref.delete())]);
+        const postDoc = await db.doc(`posts/${postId}`).get();
+        if (postDoc.exists) {
+          const nextCount = Math.max(0, Number(postDoc.get('commentCount') || 0) - deletedTotal);
+          await postDoc.ref.update({ commentCount: nextCount });
+        }
+        return await finish({ id: target, deleted: true, deletedCount: deletedTotal });
       }
       case 'moderatePost': {
         if (!['lock', 'unlock', 'pin', 'unpin'].includes(payload.mode)) throw new HttpsError('invalid-argument', 'Choose lock, unlock, pin, or unpin.');
@@ -602,7 +806,15 @@ async function adminUserInfo(user) {
     db.collection('posts').where('authorId', '==', user.uid).count().get(),
     db.collectionGroup('comments').where('authorId', '==', user.uid).count().get()
   ]);
-  return { uid: user.uid, email: user.email || '', username: profile.get('username') || '', displayName: profile.get('displayName') || '', createdAt: user.metadata.creationTime, status: profile.get('accountStatus') || 'active', posts: posts.data().count, comments: comments.data().count, admin: user.customClaims?.admin === true };
+  return {
+    uid: user.uid, email: user.email || '',
+    username: profile.get('username') || '',
+    displayName: profile.get('displayName') || '',
+    createdAt: user.metadata.creationTime,
+    status: profile.get('accountStatus') || 'active',
+    posts: posts.data().count, comments: comments.data().count,
+    admin: user.customClaims?.admin === true
+  };
 }
 
 export const initializeAdministrator = onCall({ region: REGION }, async request => {
@@ -611,32 +823,41 @@ export const initializeAdministrator = onCall({ region: REGION }, async request 
   if (!uid || email !== ADMIN_EMAIL || request.auth.token.email_verified !== true) {
     throw new HttpsError('permission-denied', `Sign in to the verified ${ADMIN_EMAIL} account to initialize the administrator role.`);
   }
-  let pageToken;
-  do {
-    const page = await auth.listUsers(1000, pageToken);
-    for (const account of page.users) {
-      if (account.uid === uid || account.customClaims?.admin !== true) continue;
-      const claims = { ...(account.customClaims || {}) };
-      delete claims.admin;
-      await auth.setCustomUserClaims(account.uid, claims);
-      await auth.revokeRefreshTokens(account.uid);
-    }
-    pageToken = page.pageToken;
-  } while (pageToken);
+  const allUsers = await listAllAuthUsers();
+  const unexpectedAdmins = allUsers
+    .filter(account => account.uid !== uid && account.customClaims?.admin === true)
+    .map(account => ({ uid: account.uid, email: account.email || '', previousClaims: account.customClaims || {} }));
+
   const current = await auth.getUser(uid);
-  await auth.setCustomUserClaims(uid, { ...(current.customClaims || {}), admin: true });
+  const previousClaims = current.customClaims || {};
+  await db.collection('adminAudit').add({
+    type: 'initialize-administrator',
+    uid, email, previousClaims, unexpectedAdmins,
+    dryRunReportOnlyForOthers: true,
+    createdAt: now()
+  });
+  await auth.setCustomUserClaims(uid, { ...previousClaims, admin: true });
   await userRef(uid).set({ role: 'admin', roleGrantedAt: now() }, { merge: true });
-  return { initialized: true, refreshRequired: true };
+  return {
+    initialized: true,
+    refreshRequired: true,
+    unexpectedAdmins: unexpectedAdmins.map(a => ({ uid: a.uid, email: a.email }))
+  };
 });
 
 export const syncPublicEntry = onDocumentWritten({ document: 'users/{uid}/entries/{entryId}', region: REGION }, async event => {
   const { uid, entryId } = event.params;
   const target = db.doc(`publicLibrary/${uid}/entries/${entryId}`);
   const after = event.data?.after;
-  if (!after?.exists) { await target.delete().catch(() => {}); return; }
   const profile = await publicRef(uid).get();
-  if (profile.get('libraryPublic') !== true) { await target.delete().catch(() => {}); return; }
-  await target.set(safePublicEntry(after.data()));
+  if (profile.get('libraryPublic') !== true) {
+    await target.delete().catch(() => {});
+    return;
+  }
+  if (!after?.exists) await target.delete().catch(() => {});
+  else await target.set(safePublicEntry(after.data()));
+  const allEntries = await db.collection(`users/${uid}/entries`).get();
+  await publicRef(uid).set(computeReaderSummary(allEntries.docs.map(d => d.data())), { merge: true });
 });
 
 export const logPublicEntryActivity = onDocumentWritten({ document: 'users/{uid}/entries/{entryId}', region: REGION }, async event => {
@@ -674,7 +895,10 @@ export const usernameSignIn = onCall({ region: REGION }, async request => {
   if (!email) throw new HttpsError('failed-precondition', 'This account needs email sign-in before username sign-in can be used.');
   const apiKey = process.env.FIREBASE_WEB_API_KEY;
   if (!apiKey) throw new HttpsError('failed-precondition', 'Set FIREBASE_WEB_API_KEY in the Cloud Functions environment before enabling username sign-in.');
-  const response = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, returnSecureToken: false }) });
+  const response = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password, returnSecureToken: false })
+  });
   if (!response.ok) throw new HttpsError('unauthenticated', 'Username or password is incorrect.');
   return { token: await auth.createCustomToken(reservation.get('uid')) };
 });

@@ -5,6 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { searchMetadata, normalizeTitleKey } from './public/metadata.js';
+
 const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT || 4173);
 const dataDir = path.join(root, 'data');
@@ -17,8 +19,11 @@ CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY, user_id INTEGER NOT N
 CREATE TABLE IF NOT EXISTS collections(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS collection_entries(collection_id INTEGER REFERENCES collections(id) ON DELETE CASCADE, entry_id INTEGER REFERENCES entries(id) ON DELETE CASCADE, position INTEGER DEFAULT 0, PRIMARY KEY(collection_id, entry_id));`);
 try { db.exec("ALTER TABLE entries ADD COLUMN reading_url TEXT DEFAULT ''"); } catch (error) { if (!String(error.message).includes('duplicate column')) throw error; }
-const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
-const norm = s => String(s || '').normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+for (const col of ["publishers TEXT DEFAULT ''", "release_status TEXT DEFAULT ''", "source_name TEXT DEFAULT ''", "source_url TEXT DEFAULT ''"]) {
+  try { db.exec(`ALTER TABLE entries ADD COLUMN ${col}`); } catch (error) { if (!String(error.message).includes('duplicate column')) throw error; }
+}
+const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
+const norm = normalizeTitleKey;
 const json = (res, status, value) => {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(value));
@@ -43,21 +48,37 @@ function safeUser(id) {
 function rowEntry(r) {
   return { ...r, alt_titles: JSON.parse(r.alt_titles || '[]'), genres: JSON.parse(r.genres || '[]'), tags: JSON.parse(r.tags || '[]'), favorite: !!r.favorite, notes_spoiler: !!r.notes_spoiler, review_spoiler: !!r.review_spoiler };
 }
-const fields = ['title', 'media', 'status', 'cover', 'description', 'alt_titles', 'year', 'creator', 'genres', 'tags', 'rating', 'progress', 'total', 'started', 'completed', 'notes', 'notes_spoiler', 'review', 'review_spoiler', 'favorite', 'external_id', 'reading_url'];
+const fields = ['title', 'media', 'status', 'cover', 'description', 'alt_titles', 'year', 'creator', 'publishers', 'release_status', 'genres', 'tags', 'rating', 'progress', 'total', 'started', 'completed', 'notes', 'notes_spoiler', 'review', 'review_spoiler', 'favorite', 'external_id', 'source_name', 'source_url', 'reading_url'];
 function entryData(data) {
   const o = {};
   for (const f of fields) if (f in data) o[f] = data[f];
   for (const f of ['alt_titles', 'genres', 'tags']) if (f in o) o[f] = JSON.stringify(Array.isArray(o[f]) ? o[f] : []);
   for (const f of ['favorite', 'notes_spoiler', 'review_spoiler']) if (f in o) o[f] = o[f] ? 1 : 0;
   if ('rating' in o) {
-    const n = Number(o.rating);
-    o.rating = Number.isFinite(n) ? Math.max(0, Math.min(10, Math.round(n * 10) / 10)) : null;
+    if (o.rating === '' || o.rating == null) o.rating = null;
+    else {
+      const n = Number(o.rating);
+      if (!Number.isFinite(n) || n < 0 || n > 10) throw new Error('Rating must be between 0 and 10.');
+      o.rating = Math.round(n * 10) / 10;
+    }
   }
-  if ('progress' in o) o.progress = Math.max(0, Number(o.progress) || 0);
-  if ('total' in o) o.total = o.total === '' ? null : (Number(o.total) || null);
-  if ('progress' in o && o.progress < 0) throw new Error('Progress must be zero or higher.');
-  if ('total' in o && o.total != null && o.total < 0) throw new Error('Total episodes or chapters must be zero or higher.');
-  if (o.progress != null && o.total != null && o.progress > o.total) throw new Error(`Progress cannot exceed the known total (${o.total}).`);
+  if ('progress' in o) {
+    if (o.progress === '' || o.progress == null) o.progress = 0;
+    else {
+      const p = Number(o.progress);
+      if (!Number.isFinite(p) || p < 0) throw new Error('Progress must be zero or higher.');
+      o.progress = Math.floor(p);
+    }
+  }
+  if ('total' in o) {
+    if (o.total === '' || o.total == null) o.total = null;
+    else {
+      const t = Number(o.total);
+      if (!Number.isFinite(t) || t < 0) throw new Error('Total episodes or chapters must be zero or higher.');
+      o.total = Math.floor(t);
+    }
+  }
+  if (o.progress != null && o.total != null && o.progress > o.total) throw new Error(`Progress (${o.progress}) cannot exceed the known total (${o.total}).`);
   if ('title' in o) o.title = String(o.title).trim().slice(0, 200);
   if ('reading_url' in o && o.reading_url) {
     try { if (!['http:', 'https:'].includes(new URL(o.reading_url).protocol)) throw new Error(); }
@@ -124,14 +145,12 @@ async function route(req, res, url) {
 
   if (url.pathname === '/api/search' && req.method === 'GET') {
     const q = url.searchParams.get('q') || '';
+    const media = url.searchParams.get('media') || 'all';
     if (!q) return json(res, 200, { results: [] });
     try {
-      const r = await fetch('https://graphql.anilist.co', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify({ query: `query ($search:String) { Page(perPage:12) { media(search:$search, sort:SEARCH_MATCH) { id title { romaji english native } description(asHtml:false) startDate { year } genres coverImage { extraLarge large } studios(isMain:true) { nodes { name } } staff(perPage:4,sort:RELEVANCE) { edges { role node { name { full } } } } chapters episodes format } } }`, variables: { search: q } }) });
-      if (!r.ok) throw new Error();
-      const d = await r.json();
-      return json(res, 200, { results: (d.data?.Page?.media || []).map(x => ({ id: x.id, title: x.title.english || x.title.romaji, alt_titles: [x.title.romaji, x.title.native].filter(Boolean), media: ['MANGA', 'ONE_SHOT', 'NOVEL'].includes(x.format) ? 'manhwa' : 'anime', description: (x.description || '').replace(/<[^>]*>/g, ' '), year: x.startDate.year, cover: x.coverImage.extraLarge || x.coverImage.large, genres: x.genres || [], creator: x.studios.nodes.map(s => s.name).join(', ') || x.staff.edges.slice(0, 2).map(e => e.node.name.full).join(', '), total: x.episodes || x.chapters, external_id: String(x.id) })) });
+      return json(res, 200, await searchMetadata(q, { mediaFilter: media }));
     } catch {
-      return json(res, 502, { error: 'AniList search is unavailable. You can add the title manually.' });
+      return json(res, 502, { error: 'Metadata search is unavailable. You can add the title manually.' });
     }
   }
 

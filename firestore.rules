@@ -8,8 +8,7 @@ service cloud.firestore {
     function active() {
       return signedIn()
         && (!exists(/databases/$(database)/documents/users/$(request.auth.uid))
-          || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == null
-          || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'active');
+          || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('accountStatus', 'active') == 'active');
     }
 
     function owns(uid) {
@@ -25,32 +24,51 @@ service cloud.firestore {
       return signedIn() && request.auth.token.admin == true;
     }
 
+    function isReservedName(key) {
+      return key in [
+        'admin', 'administrator', 'aurelis', 'moderator', 'mod',
+        'support', 'system', 'root', 'help', 'anonymous', 'staff', 'official'
+      ];
+    }
+
     function profileValid() {
-      return request.resource.data.keys().hasOnly([
+      let data = request.resource.data;
+      return data.keys().hasOnly([
         'username', 'usernameKey', 'displayName', 'displayNameKey', 'email', 'bio', 'avatar', 'banner',
         'favoriteAnime', 'favoriteManhwa', 'profilePublic', 'libraryPublic', 'showActivity',
-        'created_at', 'updatedAt', 'accountStatus', 'role'
+        'created_at', 'updatedAt', 'accountStatus', 'role', 'roleGrantedAt', 'roleUpdatedAt', 'roleUpdatedBy',
+        'statusUpdatedAt', 'statusUpdatedBy'
       ])
-      && request.resource.data.username is string
-      && request.resource.data.username.size() >= 1 && request.resource.data.username.size() <= 24
-      && request.resource.data.email is string && request.resource.data.email.size() <= 320
-      && request.resource.data.email == request.auth.token.email
-      && request.resource.data.bio is string && request.resource.data.bio.size() <= 500
-      && request.resource.data.avatar is string && request.resource.data.avatar.size() <= 1500
-      && (!('banner' in request.resource.data) || (request.resource.data.banner is string && request.resource.data.banner.size() <= 2000))
-      && (!('displayName' in request.resource.data) || (request.resource.data.displayName is string && request.resource.data.displayName.size() <= 48))
-      && (!('profilePublic' in request.resource.data) || request.resource.data.profilePublic is bool)
-      && (!('libraryPublic' in request.resource.data) || request.resource.data.libraryPublic is bool)
-      && (!('showActivity' in request.resource.data) || request.resource.data.showActivity is bool);
+      && data.username is string
+      && data.username.size() >= 3 && data.username.size() <= 24
+      && data.usernameKey is string
+      && data.usernameKey == data.username.lower()
+      && !isReservedName(data.usernameKey)
+      && data.displayName is string
+      && data.displayName.size() >= 2 && data.displayName.size() <= 48
+      && data.displayNameKey is string
+      && data.displayNameKey.size() >= 2 && data.displayNameKey.size() <= 48
+      && !isReservedName(data.displayNameKey)
+      && data.email is string && data.email.size() <= 320
+      && (data.email == '' || data.email == request.auth.token.email)
+      && data.bio is string && data.bio.size() <= 500
+      && data.avatar is string && data.avatar.size() <= 1500
+      && (!('banner' in data) || (data.banner is string && data.banner.size() <= 2000))
+      && (!('favoriteAnime' in data) || (data.favoriteAnime is string && data.favoriteAnime.size() <= 200))
+      && (!('favoriteManhwa' in data) || (data.favoriteManhwa is string && data.favoriteManhwa.size() <= 200))
+      && (!('profilePublic' in data) || data.profilePublic is bool)
+      && (!('libraryPublic' in data) || data.libraryPublic is bool)
+      && (!('showActivity' in data) || data.showActivity is bool);
     }
 
     function entryValid() {
       let data = request.resource.data;
       return data.keys().hasOnly([
         'title', 'normalized', 'media', 'status', 'cover', 'description', 'alt_titles',
-        'year', 'creator', 'genres', 'tags', 'rating', 'progress', 'total', 'started',
-        'completed', 'notes', 'notes_spoiler', 'review', 'review_spoiler', 'favorite',
-        'external_id', 'reading_url', 'created_at', 'updated_at'
+        'year', 'creator', 'publishers', 'release_status', 'genres', 'tags', 'rating',
+        'progress', 'total', 'started', 'completed', 'notes', 'notes_spoiler',
+        'review', 'review_spoiler', 'favorite', 'external_id', 'source_name',
+        'source_url', 'reading_url', 'created_at', 'updated_at'
       ])
       && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
       && data.normalized is string && data.normalized.size() <= 200
@@ -60,6 +78,8 @@ service cloud.firestore {
       && data.description is string && data.description.size() <= 12000
       && (data.year == null || (data.year is int && data.year >= 1800 && data.year <= 2200))
       && data.creator is string && data.creator.size() <= 500
+      && (!('publishers' in data) || (data.publishers is string && data.publishers.size() <= 500))
+      && (!('release_status' in data) || (data.release_status is string && data.release_status.size() <= 60))
       && data.alt_titles is list && data.alt_titles.size() <= 30
       && data.genres is list && data.genres.size() <= 50
       && data.tags is list && data.tags.size() <= 50
@@ -73,21 +93,30 @@ service cloud.firestore {
       && data.review is string && data.review.size() <= 12000
       && data.notes_spoiler is bool && data.review_spoiler is bool && data.favorite is bool
       && data.external_id is string && data.external_id.size() <= 100
-      && (!('reading_url' in data) || (data.reading_url is string && data.reading_url.size() <= 2000));
-
+      && (!('source_name' in data) || (data.source_name is string && data.source_name.size() <= 60))
+      && (!('source_url' in data) || (data.source_url is string && data.source_url.size() <= 2000))
+      && (!('reading_url' in data) || (data.reading_url is string && data.reading_url.size() <= 2000 && (data.reading_url == '' || data.reading_url.matches('^https?://.*'))));
     }
 
     match /users/{uid} {
       allow read: if owns(uid);
       allow create: if owns(uid) && profileValid()
         && (!('accountStatus' in request.resource.data) || request.resource.data.accountStatus == 'active')
-        && !request.resource.data.keys().hasAny(['role']);
+        && !request.resource.data.keys().hasAny(['role', 'roleGrantedAt', 'roleUpdatedAt', 'roleUpdatedBy', 'statusUpdatedAt', 'statusUpdatedBy'])
+        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.usernameKey)).data.uid == uid
+        && getAfter(/databases/$(database)/documents/displayNames/$(request.resource.data.displayNameKey)).data.uid == uid;
       allow update: if owns(uid) && profileValid()
-        && request.resource.data.email == resource.data.email
-        && (request.resource.data.accountStatus == resource.data.accountStatus
-          || (!('accountStatus' in resource.data) && request.resource.data.accountStatus == 'active'))
-        && ((('role' in resource.data) && request.resource.data.role == resource.data.role)
-          || (!('role' in resource.data) && !('role' in request.resource.data)));
+        && (request.resource.data.email == resource.data.email || (resource.data.email == '' && request.resource.data.email == request.auth.token.email))
+        && request.resource.data.get('accountStatus', 'active') == resource.data.get('accountStatus', 'active')
+        && request.resource.data.get('role', '') == resource.data.get('role', '')
+        && (
+          (resource.data.get('usernameKey', '') == request.resource.data.usernameKey && exists(/databases/$(database)/documents/usernames/$(request.resource.data.usernameKey)))
+          || getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.usernameKey)).data.uid == uid
+        )
+        && (
+          (resource.data.get('displayNameKey', '') == request.resource.data.displayNameKey && exists(/databases/$(database)/documents/displayNames/$(request.resource.data.displayNameKey)))
+          || getAfter(/databases/$(database)/documents/displayNames/$(request.resource.data.displayNameKey)).data.uid == uid
+        );
       allow delete: if false;
 
       match /entries/{entryId} {
@@ -133,13 +162,36 @@ service cloud.firestore {
     }
 
     match /usernames/{usernameKey} {
-      allow get: if active();
-      allow list, write: if false;
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn()
+        && usernameKey.size() >= 3 && usernameKey.size() <= 24
+        && !usernameKey.matches('.*\\s.*')
+        && !isReservedName(usernameKey)
+        && !exists(/databases/$(database)/documents/usernames/$(usernameKey))
+        && request.resource.data.keys().hasOnly(['uid', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.usernameKey == usernameKey;
+      allow update: if false;
+      allow delete: if active()
+        && resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.usernameKey != usernameKey;
     }
 
     match /displayNames/{displayNameKey} {
-      allow get: if active();
-      allow list, write: if false;
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn()
+        && displayNameKey.size() >= 2 && displayNameKey.size() <= 48
+        && !isReservedName(displayNameKey)
+        && !exists(/databases/$(database)/documents/displayNames/$(displayNameKey))
+        && request.resource.data.keys().hasOnly(['uid', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.displayNameKey == displayNameKey;
+      allow update: if false;
+      allow delete: if active()
+        && resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.displayNameKey != displayNameKey;
     }
 
     match /conversations/{conversationId} {
@@ -188,11 +240,18 @@ service cloud.firestore {
     }
 
     match /publicProfiles/{uid} {
+      function publicProfileMatchesUser() {
+        let userDoc = getAfter(/databases/$(database)/documents/users/$(uid)).data;
+        return request.resource.data.username == userDoc.username
+          && request.resource.data.displayName == userDoc.displayName;
+      }
+
       allow get, list: if active() && (resource.data.profilePublic == true || owns(uid));
       allow create: if owns(uid)
         && request.resource.data.keys().hasOnly([
           'uid', 'username', 'usernameKey', 'displayName', 'bio', 'avatar', 'banner',
-          'favoriteAnime', 'favoriteManhwa', 'profilePublic', 'libraryPublic', 'showActivity'
+          'favoriteAnime', 'favoriteManhwa', 'profilePublic', 'libraryPublic', 'showActivity',
+          'stats', 'favoriteGenres', 'topRated', 'updatedAt'
         ])
         && request.resource.data.uid == uid
         && request.resource.data.username is string
@@ -200,21 +259,35 @@ service cloud.firestore {
         && request.resource.data.bio is string && request.resource.data.bio.size() <= 500
         && request.resource.data.profilePublic is bool
         && request.resource.data.libraryPublic is bool
-        && request.resource.data.showActivity is bool;
+        && request.resource.data.showActivity is bool
+        && publicProfileMatchesUser();
       allow update: if owns(uid)
         && request.resource.data.uid == resource.data.uid
-        && request.resource.data.username == resource.data.username
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'displayName', 'bio', 'avatar', 'banner', 'favoriteAnime', 'favoriteManhwa',
-          'profilePublic', 'libraryPublic', 'showActivity'
-        ]);
+          'username', 'usernameKey', 'displayName', 'bio', 'avatar', 'banner',
+          'favoriteAnime', 'favoriteManhwa', 'profilePublic', 'libraryPublic', 'showActivity',
+          'stats', 'favoriteGenres', 'topRated', 'updatedAt'
+        ])
+        && publicProfileMatchesUser();
       allow delete: if false;
     }
 
     match /publicLibrary/{uid}/{subcollection}/{itemId} {
       allow read: if active() && (owns(uid)
         || get(/databases/$(database)/documents/publicProfiles/$(uid)).data.libraryPublic == true);
-      allow write: if false;
+      allow delete: if owns(uid) && active() && subcollection in ['entries', 'collections'];
+      allow create, update: if owns(uid) && active()
+        && get(/databases/$(database)/documents/publicProfiles/$(uid)).data.libraryPublic == true
+        && (
+          (subcollection == 'entries'
+            && request.resource.data.keys().hasOnly([
+              'title', 'media', 'status', 'cover', 'description', 'year', 'creator',
+              'publishers', 'release_status', 'genres', 'rating', 'progress', 'total',
+              'favorite', 'review', 'review_spoiler', 'external_id', 'updated_at'
+            ]))
+          || (subcollection == 'collections'
+            && request.resource.data.keys().hasOnly(['name', 'description', 'entry_ids', 'position', 'updatedAt']))
+        );
     }
 
     match /posts/{postId} {
@@ -245,6 +318,19 @@ service cloud.firestore {
 
     match /reports/{reportId} {
       allow read, write: if false;
+    }
+
+    match /metadataReports/{reportId} {
+      allow create: if active()
+        && request.resource.data.keys().hasOnly([
+          'reporterId', 'external_id', 'source_name', 'title', 'media', 'issue', 'details', 'status', 'createdAt'
+        ])
+        && request.resource.data.reporterId == request.auth.uid
+        && request.resource.data.title is string && request.resource.data.title.size() >= 1 && request.resource.data.title.size() <= 200
+        && request.resource.data.issue is string && request.resource.data.issue.size() >= 1 && request.resource.data.issue.size() <= 80
+        && request.resource.data.details is string && request.resource.data.details.size() <= 2000
+        && request.resource.data.status == 'pending';
+      allow read, update, delete: if admin();
     }
 
     match /announcements/{announcementId} {

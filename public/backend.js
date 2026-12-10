@@ -1,9 +1,10 @@
 import { firebaseConfig } from './firebase-config.js';
+import { discoverCatalog, normalizeTitleKey, searchMetadata } from './metadata.js';
 
 const REQUIRED_CONFIG = ['apiKey', 'authDomain', 'projectId', 'appId'];
 const hasConfig = REQUIRED_CONFIG.every(key => Boolean(firebaseConfig[key]?.trim()));
 const localBackend = !hasConfig && ['localhost', '127.0.0.1'].includes(window.location.hostname);
-let appSdk = {}, authSdk = {}, firestoreSdk = {}, functionsSdk = {}, sdkLoadError = null;
+let appSdk = {}, authSdk = {}, firestoreSdk = {}, functionsSdk = {}, storageSdk = {}, sdkLoadError = null;
 
 if (hasConfig) {
   try {
@@ -12,7 +13,10 @@ if (hasConfig) {
       import('https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js'),
       import('https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js')
     ]);
-    functionsSdk = await import('https://www.gstatic.com/firebasejs/13.4.0/firebase-functions.js').catch(() => ({}));
+    [functionsSdk, storageSdk] = await Promise.all([
+      import('https://www.gstatic.com/firebasejs/13.4.0/firebase-functions.js').catch(() => ({})),
+      import('https://www.gstatic.com/firebasejs/13.4.0/firebase-storage.js').catch(() => ({}))
+    ]);
   } catch (error) {
     sdkLoadError = error;
   }
@@ -55,17 +59,32 @@ const {
 } = firestoreSdk;
 
 const { getFunctions, httpsCallable } = functionsSdk;
+const { getStorage, ref: storageRef, uploadBytes, getDownloadURL, deleteObject } = storageSdk;
 
-const app = hasConfig && !sdkLoadError ? initializeApp(firebaseConfig) : null;
+const app = hasConfig && !sdkLoadError ? initializeApp({
+  storageBucket: firebaseConfig.storageBucket || `${firebaseConfig.projectId}.firebasestorage.app`,
+  ...firebaseConfig
+}) : null;
 const auth = app ? getAuth(app) : null;
 const db = app ? getFirestore(app) : null;
 const functions = app && getFunctions ? getFunctions(app, 'northamerica-northeast2') : null;
+const storage = app && getStorage ? getStorage(app) : null;
+
 const ENTRY_FIELDS = [
   'title', 'media', 'status', 'cover', 'description', 'alt_titles', 'year',
-  'creator', 'genres', 'tags', 'rating', 'progress', 'total', 'started',
-  'completed', 'notes', 'notes_spoiler', 'review', 'review_spoiler',
-  'favorite', 'external_id', 'reading_url'
+  'creator', 'publishers', 'release_status', 'genres', 'tags', 'rating',
+  'progress', 'total', 'started', 'completed', 'notes', 'notes_spoiler',
+  'review', 'review_spoiler', 'favorite', 'external_id', 'source_name',
+  'source_url', 'reading_url'
 ];
+
+const RESERVED_NAMES = new Set([
+  'admin', 'administrator', 'aurelis', 'moderator', 'mod',
+  'support', 'system', 'root', 'help', 'anonymous', 'staff', 'official'
+]);
+const USERNAME_REGEX = /^[\p{L}\p{N}_-]{3,24}$/u;
+
+const clean = (value, max = 2000) => String(value ?? '').trim().slice(0, max);
 
 function requireFirebase() {
   if (!hasConfig) {
@@ -87,7 +106,9 @@ function friendlyAuthError(error) {
     'auth/weak-password': 'Choose a password with at least 10 characters.',
     'auth/user-disabled': 'This account has been disabled.',
     'auth/network-request-failed': 'Could not reach Firebase. Check your connection and try again.',
-    'permission-denied': 'Firebase denied this request. Check that the Firestore rules are published.'
+    'permission-denied': 'You do not have permission to perform that action.',
+    'storage/unauthorized': 'Storage upload permission was denied. Deploy storage.rules and enable Firebase Storage.',
+    'storage/unknown': 'Firebase Storage could not complete the upload. Confirm Storage is enabled in Firebase Console.'
   };
   return messages[error.code] || error.message || 'Firebase could not complete that action.';
 }
@@ -96,35 +117,166 @@ function profileRef(user) {
   return doc(db, 'users', user.uid);
 }
 
+function sanitizeBaseUsername(raw) {
+  const cleaned = String(raw || '')
+    .normalize('NFKC')
+    .replace(/[^\p{L}\p{N}_-]+/gu, '_')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .slice(0, 20);
+  if (cleaned.length >= 3 && !RESERVED_NAMES.has(cleaned.toLowerCase())) return cleaned;
+  return 'reader';
+}
+
+async function pickAvailableNames(preferredUsername, preferredDisplayName, uid) {
+  const baseUser = sanitizeBaseUsername(preferredUsername);
+  const baseDisplay = clean(preferredDisplayName || baseUser, 44) || baseUser;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const suffix = attempt === 0 ? '' : attempt <= 4 ? `_${attempt + 1}` : `_${uid.slice(0, 4)}${attempt}`;
+    const candidateUser = `${baseUser.slice(0, 24 - suffix.length)}${suffix}`;
+    const candidateDisplay = attempt === 0 && !RESERVED_NAMES.has(baseDisplay.toLowerCase())
+      ? baseDisplay
+      : `${baseDisplay.slice(0, 48 - suffix.length)}${suffix}`;
+    const uKey = candidateUser.toLowerCase();
+    const dKey = candidateDisplay.normalize('NFKC').toLowerCase();
+    if (RESERVED_NAMES.has(uKey) || RESERVED_NAMES.has(dKey)) continue;
+    const [uSnap, dSnap] = await Promise.all([
+      getDoc(doc(db, 'usernames', uKey)).catch(() => null),
+      getDoc(doc(db, 'displayNames', dKey)).catch(() => null)
+    ]);
+    const uFree = !uSnap?.exists() || uSnap.data()?.uid === uid;
+    const dFree = !dSnap?.exists() || dSnap.data()?.uid === uid;
+    if (uFree && dFree) {
+      return { username: candidateUser, usernameKey: uKey, displayName: candidateDisplay, displayNameKey: dKey };
+    }
+  }
+  const fallback = `reader_${uid.slice(0, 8)}`;
+  return { username: fallback, usernameKey: fallback.toLowerCase(), displayName: fallback, displayNameKey: fallback.toLowerCase() };
+}
+
 async function ensureProfile(user, preferredName = '') {
   const reference = profileRef(user);
-  const snapshot = await getDoc(reference);
+  const publicReference = doc(db, 'publicProfiles', user.uid);
+  const [snapshot, publicSnap] = await Promise.all([
+    getDoc(reference),
+    getDoc(publicReference).catch(() => null)
+  ]);
+
   if (!snapshot.exists()) {
-    const username = preferredName.trim() || user.displayName || user.email?.split('@')[0] || 'Reader';
+    const names = await pickAvailableNames(
+      preferredName.trim() || user.displayName || user.email?.split('@')[0] || 'reader',
+      preferredName.trim() || user.displayName || user.email?.split('@')[0] || 'Reader',
+      user.uid
+    );
+    const now = new Date().toISOString();
     const profile = {
-      username: username.slice(0, 24), email: user.email || '', bio: '',
-      avatar: String(user.photoURL || '').slice(0, 1000), created_at: new Date().toISOString()
+      username: names.username,
+      usernameKey: names.usernameKey,
+      displayName: names.displayName,
+      displayNameKey: names.displayNameKey,
+      email: user.email || '',
+      bio: '',
+      avatar: String(user.photoURL || '').slice(0, 1500),
+      banner: '',
+      favoriteAnime: '',
+      favoriteManhwa: '',
+      profilePublic: true,
+      libraryPublic: false,
+      showActivity: true,
+      created_at: now,
+      updatedAt: now
     };
-    await setDoc(reference, profile);
-    return {
-      id: user.uid, ...profile, displayName: (user.displayName || username).slice(0, 48),
-      banner: '', favoriteAnime: '', favoriteManhwa: '',
-      profilePublic: true, libraryPublic: false, showActivity: true
-    };
+    await runTransaction(db, async tx => {
+      const nameDocRef = doc(db, 'usernames', names.usernameKey);
+      const displayDocRef = doc(db, 'displayNames', names.displayNameKey);
+      const [nameRes, displayRes] = await Promise.all([tx.get(nameDocRef), tx.get(displayDocRef)]);
+      if (nameRes.exists() && nameRes.data().uid !== user.uid) throw new Error('Could not initialize unique username. Try again.');
+      if (displayRes.exists() && displayRes.data().uid !== user.uid) throw new Error('Could not initialize unique display name. Try again.');
+      tx.set(nameDocRef, { uid: user.uid, createdAt: serverTimestamp() });
+      tx.set(displayDocRef, { uid: user.uid, createdAt: serverTimestamp() });
+      tx.set(reference, profile);
+      tx.set(publicReference, {
+        uid: user.uid,
+        username: profile.username,
+        usernameKey: profile.usernameKey,
+        displayName: profile.displayName,
+        bio: '',
+        avatar: profile.avatar,
+        banner: '',
+        favoriteAnime: '',
+        favoriteManhwa: '',
+        profilePublic: true,
+        libraryPublic: false,
+        showActivity: true,
+        updatedAt: now
+      });
+    });
+    return { id: user.uid, ...profile };
   }
+
   const existing = snapshot.data();
-  const coreProfile = {
-    username: String(existing.username || user.displayName || user.email?.split('@')[0] || 'Reader').slice(0, 24),
-    email: user.email || existing.email || '',
-    bio: String(existing.bio || '').slice(0, 400),
-    avatar: String(existing.avatar || user.photoURL || '').slice(0, 1000)
-  };
-  await setDoc(reference, coreProfile, { merge: true });
+  const hasReservations = Boolean(existing.usernameKey && existing.displayNameKey && publicSnap?.exists());
+  if (!hasReservations) {
+    const names = await pickAvailableNames(
+      existing.username || preferredName || user.displayName || user.email?.split('@')[0] || 'reader',
+      existing.displayName || existing.username || user.displayName || 'Reader',
+      user.uid
+    );
+    const now = new Date().toISOString();
+    const migrated = {
+      username: existing.usernameKey ? existing.username : names.username,
+      usernameKey: existing.usernameKey || names.usernameKey,
+      displayName: existing.displayNameKey ? existing.displayName : names.displayName,
+      displayNameKey: existing.displayNameKey || names.displayNameKey,
+      email: existing.email || user.email || '',
+      bio: String(existing.bio || '').slice(0, 500),
+      avatar: String(existing.avatar || user.photoURL || '').slice(0, 1500),
+      banner: String(existing.banner || '').slice(0, 2000),
+      favoriteAnime: String(existing.favoriteAnime || '').slice(0, 200),
+      favoriteManhwa: String(existing.favoriteManhwa || '').slice(0, 200),
+      profilePublic: existing.profilePublic !== false,
+      libraryPublic: existing.libraryPublic === true,
+      showActivity: existing.showActivity !== false,
+      updatedAt: now
+    };
+    await runTransaction(db, async tx => {
+      const nameDocRef = doc(db, 'usernames', migrated.usernameKey);
+      const displayDocRef = doc(db, 'displayNames', migrated.displayNameKey);
+      const [nameRes, displayRes] = await Promise.all([tx.get(nameDocRef), tx.get(displayDocRef)]);
+      if (!nameRes.exists()) tx.set(nameDocRef, { uid: user.uid, createdAt: serverTimestamp() });
+      if (!displayRes.exists()) tx.set(displayDocRef, { uid: user.uid, createdAt: serverTimestamp() });
+      tx.set(reference, migrated, { merge: true });
+      tx.set(publicReference, {
+        uid: user.uid,
+        username: migrated.username,
+        usernameKey: migrated.usernameKey,
+        displayName: migrated.displayName,
+        bio: migrated.bio,
+        avatar: migrated.avatar,
+        banner: migrated.banner,
+        favoriteAnime: migrated.favoriteAnime,
+        favoriteManhwa: migrated.favoriteManhwa,
+        profilePublic: migrated.profilePublic,
+        libraryPublic: migrated.libraryPublic,
+        showActivity: migrated.showActivity,
+        updatedAt: now
+      }, { merge: true });
+    });
+    return { id: user.uid, ...existing, ...migrated };
+  }
+
   return {
-    id: user.uid, ...existing, ...coreProfile,
-    displayName: existing.displayName || user.displayName || coreProfile.username,
-    banner: existing.banner || '', favoriteAnime: existing.favoriteAnime || '', favoriteManhwa: existing.favoriteManhwa || '',
-    profilePublic: existing.profilePublic !== false, libraryPublic: existing.libraryPublic === true,
+    id: user.uid,
+    ...existing,
+    username: String(existing.username || 'Reader').slice(0, 24),
+    displayName: String(existing.displayName || existing.username || 'Reader').slice(0, 48),
+    email: existing.email || user.email || '',
+    bio: String(existing.bio || '').slice(0, 500),
+    avatar: String(existing.avatar || '').slice(0, 1500),
+    banner: String(existing.banner || '').slice(0, 2000),
+    favoriteAnime: existing.favoriteAnime || '',
+    favoriteManhwa: existing.favoriteManhwa || '',
+    profilePublic: existing.profilePublic !== false,
+    libraryPublic: existing.libraryPublic === true,
     showActivity: existing.showActivity !== false
   };
 }
@@ -165,33 +317,68 @@ async function callFunction(name, payload = {}) {
   return result.data;
 }
 
-function normalizeEntry(input) {
+function isFunctionsUnavailable(error) {
+  return ['functions/not-found', 'functions/unavailable', 'functions/unimplemented'].includes(error?.code)
+    || String(error?.message || '').includes('deployed Firebase Cloud Functions');
+}
+
+export function normalizeEntry(input) {
   const entry = {};
   for (const field of ENTRY_FIELDS) {
     if (field in input) entry[field] = input[field];
   }
   for (const field of ['alt_titles', 'genres', 'tags']) {
-    if (field in entry) entry[field] = Array.isArray(entry[field]) ? entry[field] : [];
+    if (field in entry) entry[field] = Array.isArray(entry[field]) ? entry[field].map(s => String(s).trim()).filter(Boolean) : [];
   }
   for (const field of ['favorite', 'notes_spoiler', 'review_spoiler']) {
     if (field in entry) entry[field] = Boolean(entry[field]);
   }
   if ('rating' in entry) {
-    const rating = Number(entry.rating);
-    entry.rating = Number.isFinite(rating) ? Math.max(0, Math.min(10, Math.round(rating * 10) / 10)) : null;
+    if (entry.rating === '' || entry.rating == null) entry.rating = null;
+    else {
+      const rating = Number(entry.rating);
+      if (!Number.isFinite(rating) || rating < 0 || rating > 10) {
+        throw new Error('Rating must be between 0 and 10.');
+      }
+      entry.rating = Math.round(rating * 10) / 10;
+    }
   }
-  if ('progress' in entry) entry.progress = Math.max(0, Number(entry.progress) || 0);
-  if ('total' in entry) entry.total = entry.total === '' ? null : (Number(entry.total) || null);
+  if ('progress' in entry) {
+    if (entry.progress === '' || entry.progress == null) entry.progress = 0;
+    else {
+      const p = Number(entry.progress);
+      if (!Number.isFinite(p) || p < 0) throw new Error('Progress must be zero or higher.');
+      entry.progress = Math.floor(p);
+    }
+  }
+  if ('total' in entry) {
+    if (entry.total === '' || entry.total == null) entry.total = null;
+    else {
+      const t = Number(entry.total);
+      if (!Number.isFinite(t) || t < 0) throw new Error('Total episodes or chapters must be zero or higher.');
+      entry.total = Math.floor(t);
+    }
+  }
   const nextProgress = entry.progress;
   const nextTotal = entry.total;
-  if (nextProgress != null && (!Number.isFinite(nextProgress) || nextProgress < 0)) throw new Error('Progress must be zero or higher.');
-  if (nextTotal != null && (!Number.isFinite(nextTotal) || nextTotal < 0)) throw new Error('Total episodes or chapters must be zero or higher.');
   if (nextProgress != null && nextTotal != null && nextProgress > nextTotal) {
     const unit = entry.media === 'manhwa' ? 'chapters' : 'episodes';
-    throw new Error(`Read or watched ${unit} cannot exceed the known total (${nextTotal}).`);
+    throw new Error(`Read or watched ${unit} (${nextProgress}) cannot exceed the known total (${nextTotal}).`);
   }
-  if ('year' in entry) entry.year = entry.year === '' || entry.year == null ? null : Number(entry.year);
+  if ('year' in entry) {
+    if (entry.year === '' || entry.year == null) entry.year = null;
+    else {
+      const y = Number(entry.year);
+      if (!Number.isInteger(y) || y < 1800 || y > 2200) throw new Error('Release year must be between 1800 and 2200.');
+      entry.year = y;
+    }
+  }
   if ('title' in entry) entry.title = String(entry.title || '').trim().slice(0, 200);
+  if ('creator' in entry) entry.creator = String(entry.creator || '').trim().slice(0, 500);
+  if ('publishers' in entry) entry.publishers = String(entry.publishers || '').trim().slice(0, 500);
+  if ('release_status' in entry) entry.release_status = String(entry.release_status || '').trim().slice(0, 60);
+  if ('source_name' in entry) entry.source_name = String(entry.source_name || '').trim().slice(0, 60);
+  if ('source_url' in entry) entry.source_url = String(entry.source_url || '').trim().slice(0, 2000);
   if ('reading_url' in entry) {
     const readingUrl = String(entry.reading_url || '').trim();
     if (readingUrl) {
@@ -203,69 +390,222 @@ function normalizeEntry(input) {
   return entry;
 }
 
-async function searchAniList(search) {
-  if (!search) return { results: [] };
-  const normalizedSearch = search.trim().toLocaleLowerCase();
-  const cacheKey = `aurelis:metadata:v1:${normalizedSearch}`;
-  try {
-    const cached = sessionStorage.getItem(cacheKey);
-    if (cached) {
-      const record = JSON.parse(cached);
-      if (Date.now() - record.savedAt < 30 * 60 * 1000) return record.value;
-    }
-  } catch { /* Session caching is an optimization; always keep search usable. */ }
-  const response = await fetch('https://graphql.anilist.co', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({
-      query: `query ($search:String) { Page(perPage:25) { media(search:$search, sort:SEARCH_MATCH) { id siteUrl title { romaji english native } description(asHtml:false) startDate { year } endDate { year } status genres averageScore popularity coverImage { extraLarge large } studios(isMain:true) { nodes { name } } staff(perPage:10,sort:RELEVANCE) { edges { role node { name { full } } } } chapters episodes format } } }`,
-      variables: { search }
-    })
-  });
-  if (!response.ok) throw new Error('AniList search is unavailable. You can add the title manually.');
-  const payload = await response.json();
-  const value = {
-    results: (payload.data?.Page?.media || []).map(item => ({
-      id: item.id,
-      title: item.title?.english || item.title?.romaji || item.title?.native || 'Untitled',
-      alt_titles: [item.title?.romaji, item.title?.native].filter(Boolean),
-      media: ['MANGA', 'ONE_SHOT', 'NOVEL'].includes(item.format) ? 'manhwa' : 'anime',
-      description: (item.description || '').replace(/<[^>]*>/g, ' '),
-      year: item.startDate?.year || null,
-      release_status: item.status || '',
-      cover: item.coverImage?.extraLarge || item.coverImage?.large || '',
-      genres: item.genres || [],
-      creator: item.studios?.nodes?.map(studio => studio.name).join(', ') || item.staff?.edges?.filter(edge => /story|art|author|artist|writer/i.test(edge.role)).slice(0, 3).map(edge => edge.node.name.full).join(', ') || item.staff?.edges?.slice(0, 2).map(edge => edge.node.name.full).join(', ') || '',
-      total: item.episodes || item.chapters || null,
-      external_id: String(item.id),
-      external_rating: item.averageScore == null ? null : item.averageScore / 10,
-      source_url: item.siteUrl || ''
-    }))
+function safePublicEntryClient(entry) {
+  return {
+    title: entry.title || '',
+    media: entry.media || 'anime',
+    status: entry.status || 'planning',
+    cover: entry.cover || '',
+    description: entry.description || '',
+    year: entry.year ?? null,
+    creator: entry.creator || '',
+    publishers: entry.publishers || '',
+    release_status: entry.release_status || '',
+    genres: Array.isArray(entry.genres) ? entry.genres : [],
+    rating: entry.rating ?? null,
+    progress: entry.progress || 0,
+    total: entry.total ?? null,
+    favorite: entry.favorite === true,
+    review: entry.review || '',
+    review_spoiler: entry.review_spoiler === true,
+    external_id: entry.external_id || '',
+    updated_at: entry.updated_at || new Date().toISOString()
   };
-  try { sessionStorage.setItem(cacheKey, JSON.stringify({ savedAt: Date.now(), value })); } catch { /* Full storage must not prevent displaying results. */ }
-  return value;
 }
 
-async function discoverAniList(media, genres = []) {
-  const type = media === 'manhwa' ? 'MANGA' : 'ANIME';
-  const genreKey = genres.slice(0, 3).sort().join(',');
-  const key = `aurelis:discover:v1:${type}:${genreKey}`;
-  try {
-    const cached = sessionStorage.getItem(key);
-    if (cached) {
-      const record = JSON.parse(cached);
-      if (Date.now() - record.savedAt < 60 * 60 * 1000) return record.value;
+function computeReaderSummaryClient(entries) {
+  const animeCompleted = entries.filter(e => e.media === 'anime' && e.status === 'completed').length;
+  const manhwaCompleted = entries.filter(e => e.media === 'manhwa' && e.status === 'completed').length;
+  const chaptersRead = entries.filter(e => e.media === 'manhwa').reduce((sum, e) => sum + (Number(e.progress) || 0), 0);
+  const episodesWatched = entries.filter(e => e.media === 'anime').reduce((sum, e) => sum + (Number(e.progress) || 0), 0);
+  const genreCounts = {};
+  for (const e of entries) {
+    const weight = (e.favorite ? 2 : 1) + (Number(e.rating) >= 8 ? 1 : 0);
+    for (const g of (Array.isArray(e.genres) ? e.genres : [])) {
+      genreCounts[g] = (genreCounts[g] || 0) + weight;
     }
-  } catch { /* Cache availability must not block discovery. */ }
-  const query = `query ($type: MediaType!, $genres: [String]) { trending: Page(page: 1, perPage: 8) { media(type: $type, sort: TRENDING_DESC) { id siteUrl title { romaji english native } description(asHtml: false) startDate { year } genres coverImage { extraLarge large } averageScore chapters episodes format } } popular: Page(page: 1, perPage: 8) { media(type: $type, sort: POPULARITY_DESC) { id siteUrl title { romaji english native } description(asHtml: false) startDate { year } genres coverImage { extraLarge large } averageScore chapters episodes format } } matched: Page(page: 1, perPage: 8) { media(type: $type, genre_in: $genres, sort: SCORE_DESC) { id siteUrl title { romaji english native } description(asHtml: false) startDate { year } genres coverImage { extraLarge large } averageScore chapters episodes format } } }`;
-  const response = await fetch('https://graphql.anilist.co', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ query, variables: { type, genres: genreKey ? genreKey.split(',') : null } }) });
-  if (!response.ok) throw new Error('Recommendations are temporarily unavailable. Try again in a moment.');
-  const payload = await response.json();
-  const mapMedia = item => ({ id: item.id, external_id: String(item.id), source_url: item.siteUrl || '', title: item.title?.english || item.title?.romaji || item.title?.native || 'Untitled', alt_titles: [item.title?.romaji, item.title?.native].filter(Boolean), media: type === 'MANGA' ? 'manhwa' : 'anime', description: (item.description || '').replace(/<[^>]*>/g, ' '), year: item.startDate?.year || null, cover: item.coverImage?.extraLarge || item.coverImage?.large || '', genres: item.genres || [], total: item.episodes || item.chapters || null, external_rating: item.averageScore == null ? null : item.averageScore / 10 });
-  const results = payload.data || {};
-  const value = { trending: (results.trending?.media || []).map(mapMedia), popular: (results.popular?.media || []).map(mapMedia), matched: (results.matched?.media || []).map(mapMedia) };
-  try { sessionStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), value })); } catch { /* Ignore unavailable session storage. */ }
-  return value;
+  }
+  const favoriteGenres = Object.entries(genreCounts).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([g]) => g);
+  const topRated = entries
+    .filter(e => e.rating != null)
+    .sort((a, b) => Number(b.rating) - Number(a.rating))
+    .slice(0, 3)
+    .map(e => ({ title: e.title || '', media: e.media || 'anime', rating: Number(e.rating), cover: e.cover || '' }));
+  return {
+    stats: { animeCompleted, manhwaCompleted, chaptersRead, episodesWatched, totalCompleted: animeCompleted + manhwaCompleted },
+    favoriteGenres,
+    topRated
+  };
+}
+
+async function syncPublicLibraryClient(uid, libraryPublic) {
+  const entriesSnap = await getDocs(collection(db, 'users', uid, 'entries'));
+  const entries = entriesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+  const summary = computeReaderSummaryClient(entries);
+  await setDoc(doc(db, 'publicProfiles', uid), {
+    ...summary,
+    updatedAt: new Date().toISOString()
+  }, { merge: true }).catch(() => {});
+
+  const publicEntriesRef = collection(db, 'publicLibrary', uid, 'entries');
+  if (!libraryPublic) {
+    const existingPublic = await getDocs(publicEntriesRef).catch(() => null);
+    if (existingPublic) await Promise.all(existingPublic.docs.map(d => deleteDoc(d.ref).catch(() => {})));
+    return;
+  }
+  await Promise.all(entries.map(entry => setDoc(doc(publicEntriesRef, entry.id), safePublicEntryClient(entry)).catch(() => {})));
+}
+
+async function reserveAndSaveProfileClient(user, input) {
+  const username = clean(input.username, 24);
+  const displayName = clean(input.displayName, 48) || username;
+  if (!USERNAME_REGEX.test(username)) {
+    throw new Error('Choose a valid username (3–24 letters, numbers, underscores, or hyphens).');
+  }
+  if (displayName.length < 2 || /[\u0000-\u001f]/.test(displayName)) {
+    throw new Error('Display name must contain 2–48 readable characters.');
+  }
+  const usernameKey = username.toLowerCase();
+  const displayNameKey = displayName.normalize('NFKC').toLowerCase();
+  if (RESERVED_NAMES.has(usernameKey) || RESERVED_NAMES.has(displayNameKey)) {
+    throw new Error('That username or display name is reserved. Choose another.');
+  }
+
+  const avatar = clean(input.avatar, 1500);
+  const banner = clean(input.banner, 2000);
+  for (const [label, urlValue] of [['Profile image URL', avatar], ['Profile banner URL', banner]]) {
+    if (urlValue) {
+      try { if (!['http:', 'https:'].includes(new URL(urlValue).protocol)) throw new Error(); }
+      catch { throw new Error(`${label} must start with http:// or https://.`); }
+    }
+  }
+
+  const values = {
+    displayName,
+    bio: clean(input.bio, 500),
+    avatar,
+    banner,
+    favoriteAnime: clean(input.favoriteAnime, 200),
+    favoriteManhwa: clean(input.favoriteManhwa, 200),
+    profilePublic: input.profilePublic !== false,
+    libraryPublic: input.libraryPublic === true,
+    showActivity: input.showActivity !== false,
+    updatedAt: new Date().toISOString()
+  };
+
+  for (const [media, title] of [['anime', values.favoriteAnime], ['manhwa', values.favoriteManhwa]]) {
+    if (!title) continue;
+    const match = await getDocs(query(collection(db, 'users', user.uid, 'entries'), where('media', '==', media), where('title', '==', title), limit(1)));
+    if (match.empty) throw new Error(`Favorite ${media} must be selected from your library.`);
+  }
+
+  const userDocRef = profileRef(user);
+  const publicDocRef = doc(db, 'publicProfiles', user.uid);
+  const nameDocRef = doc(db, 'usernames', usernameKey);
+  const displayDocRef = doc(db, 'displayNames', displayNameKey);
+
+  await runTransaction(db, async tx => {
+    const [nameSnap, displaySnap, oldProfileSnap] = await Promise.all([
+      tx.get(nameDocRef),
+      tx.get(displayDocRef),
+      tx.get(userDocRef)
+    ]);
+    if (nameSnap.exists() && nameSnap.data().uid !== user.uid) {
+      throw new Error('That username is already taken.');
+    }
+    if (displaySnap.exists() && displaySnap.data().uid !== user.uid) {
+      throw new Error('That display name is already taken.');
+    }
+    const oldNameKey = oldProfileSnap.data()?.usernameKey;
+    const oldDisplayKey = oldProfileSnap.data()?.displayNameKey;
+    if (oldNameKey && oldNameKey !== usernameKey) {
+      const oldNameRef = doc(db, 'usernames', oldNameKey);
+      const oldNameSnap = await tx.get(oldNameRef);
+      if (oldNameSnap.exists() && oldNameSnap.data().uid === user.uid) tx.delete(oldNameRef);
+    }
+    if (oldDisplayKey && oldDisplayKey !== displayNameKey) {
+      const oldDispRef = doc(db, 'displayNames', oldDisplayKey);
+      const oldDispSnap = await tx.get(oldDispRef);
+      if (oldDispSnap.exists() && oldDispSnap.data().uid === user.uid) tx.delete(oldDispRef);
+    }
+    if (!nameSnap.exists()) tx.set(nameDocRef, { uid: user.uid, createdAt: serverTimestamp() });
+    if (!displaySnap.exists()) tx.set(displayDocRef, { uid: user.uid, createdAt: serverTimestamp() });
+
+    tx.set(userDocRef, {
+      username, usernameKey, displayName, displayNameKey,
+      email: user.email || oldProfileSnap.data()?.email || '',
+      ...values
+    }, { merge: true });
+
+    tx.set(publicDocRef, {
+      uid: user.uid,
+      username,
+      usernameKey,
+      ...values
+    }, { merge: true });
+  });
+
+  await updateProfile(user, { displayName }).catch(() => {});
+  await syncPublicLibraryClient(user.uid, values.libraryPublic);
+  return { id: user.uid, username, usernameKey, displayNameKey, email: user.email || '', ...values };
+}
+
+async function optimizeImageFile(file, maxDimension = 512) {
+  const validTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+  if (!validTypes.includes(file.type)) {
+    throw new Error('Choose a PNG, JPEG, WebP, or GIF image.');
+  }
+  if (file.size > 8 * 1024 * 1024) {
+    throw new Error('Image must be 8 MB or smaller before upload.');
+  }
+  if (file.type === 'image/gif') {
+    if (file.size > 2 * 1024 * 1024) throw new Error('GIF images must be 2 MB or smaller.');
+    return { blob: file, contentType: file.type, ext: 'gif' };
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    bitmap.close?.();
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.86))
+      || await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.86));
+    if (blob && blob.size <= 2 * 1024 * 1024) {
+      return { blob, contentType: blob.type, ext: blob.type === 'image/webp' ? 'webp' : 'jpg' };
+    }
+  } catch { /* Fallback to direct upload if canvas conversion isn't supported. */ }
+  if (file.size > 2 * 1024 * 1024) throw new Error('Compressed image exceeds 2 MB. Choose a smaller image.');
+  return { blob: file, contentType: file.type, ext: file.type.split('/')[1] || 'png' };
+}
+
+export async function uploadUserImage(file, folder = 'avatars') {
+  if (localBackend) throw new Error('Image upload to Firebase Storage is only available when Firebase is configured.');
+  requireFirebase();
+  const user = await getSignedInUser();
+  if (!user) throw new Error('Sign in before uploading an image.');
+  if (!storage || !storageRef || !uploadBytes || !getDownloadURL) {
+    throw new Error('Firebase Storage SDK failed to load. Refresh and try again.');
+  }
+  const maxDim = folder === 'covers' ? 720 : 512;
+  const { blob, contentType, ext } = await optimizeImageFile(file, maxDim);
+  const path = `${folder}/${user.uid}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  const fileRef = storageRef(storage, path);
+  await uploadBytes(fileRef, blob, { contentType, cacheControl: 'public,max-age=31536000' });
+  const url = await getDownloadURL(fileRef);
+  return { url, path };
+}
+
+export async function deleteUploadedImageByUrl(url) {
+  if (!storage || !storageRef || !deleteObject || !url) return;
+  try {
+    if (!url.includes('firebasestorage.googleapis.com')) return;
+    await deleteObject(storageRef(storage, url));
+  } catch { /* Ignore if already deleted or external URL. */ }
 }
 
 async function libraryRequest(path, method, body, user) {
@@ -284,13 +624,14 @@ async function libraryRequest(path, method, body, user) {
   if (!entryId && method === 'POST') {
     const entry = {
       media: 'anime', status: 'planning', cover: '', description: '', alt_titles: [],
-      year: null, creator: '', genres: [], tags: [], rating: null, progress: 0,
-      total: null, started: '', completed: '', notes: '', notes_spoiler: false,
-      review: '', review_spoiler: false, favorite: false, external_id: '', reading_url: '',
+      year: null, creator: '', publishers: '', release_status: '', genres: [], tags: [],
+      rating: null, progress: 0, total: null, started: '', completed: '', notes: '',
+      notes_spoiler: false, review: '', review_spoiler: false, favorite: false,
+      external_id: '', source_name: '', source_url: '', reading_url: '',
       ...normalizeEntry(body)
     };
     if (!entry.title) throw new Error('A title is required.');
-    entry.normalized = entry.title.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    entry.normalized = normalizeTitleKey(entry.title);
     const duplicate = await getDocs(query(entriesRef, where('normalized', '==', entry.normalized)));
     if (!duplicate.empty) throw new Error('That title is already in your library.');
     const now = new Date().toISOString();
@@ -299,6 +640,11 @@ async function libraryRequest(path, method, body, user) {
       created_at: now,
       updated_at: now
     });
+    const publicProfile = await getDoc(doc(db, 'publicProfiles', user.uid)).catch(() => null);
+    if (publicProfile?.data()?.libraryPublic === true) {
+      await setDoc(doc(db, 'publicLibrary', user.uid, 'entries', created.id), safePublicEntryClient({ ...entry, updated_at: now })).catch(() => {});
+      syncPublicLibraryClient(user.uid, true).catch(() => {});
+    }
     return { entry: { id: created.id, ...entry, created_at: now, updated_at: now } };
   }
 
@@ -314,6 +660,9 @@ async function libraryRequest(path, method, body, user) {
       entry_ids: item.data().entry_ids.filter(id => id !== entryId)
     })));
     await deleteDoc(reference);
+    await deleteDoc(doc(db, 'publicLibrary', user.uid, 'entries', entryId)).catch(() => {});
+    const publicProfile = await getDoc(doc(db, 'publicProfiles', user.uid)).catch(() => null);
+    if (publicProfile?.data()?.libraryPublic === true) syncPublicLibraryClient(user.uid, true).catch(() => {});
     return { ok: true };
   }
   if (method === 'PATCH') {
@@ -322,16 +671,22 @@ async function libraryRequest(path, method, body, user) {
     const merged = { ...existing.data(), ...patch };
     if (merged.progress < 0 || (merged.total != null && merged.total < 0)) throw new Error('Progress and totals must be zero or higher.');
     if (merged.total != null && merged.progress > merged.total) {
-      throw new Error(`${merged.media === 'manhwa' ? 'Read chapters' : 'Watched episodes'} cannot exceed the known total (${merged.total}).`);
+      throw new Error(`${merged.media === 'manhwa' ? 'Read chapters' : 'Watched episodes'} (${merged.progress}) cannot exceed the known total (${merged.total}).`);
     }
     if (patch.title) {
-      patch.normalized = patch.title.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+      patch.normalized = normalizeTitleKey(patch.title);
       const duplicate = await getDocs(query(entriesRef, where('normalized', '==', patch.normalized)));
       if (duplicate.docs.some(item => item.id !== entryId)) throw new Error('That title is already in your library.');
     }
     patch.updated_at = new Date().toISOString();
     await updateDoc(reference, patch);
-    return { entry: { id: existing.id, ...existing.data(), ...patch } };
+    const updatedEntry = { id: existing.id, ...existing.data(), ...patch };
+    const publicProfile = await getDoc(doc(db, 'publicProfiles', user.uid)).catch(() => null);
+    if (publicProfile?.data()?.libraryPublic === true) {
+      await setDoc(doc(db, 'publicLibrary', user.uid, 'entries', entryId), safePublicEntryClient(updatedEntry)).catch(() => {});
+      syncPublicLibraryClient(user.uid, true).catch(() => {});
+    }
+    return { entry: updatedEntry };
   }
   return null;
 }
@@ -367,7 +722,7 @@ async function collectionsRequest(path, method, body, user) {
   if (method === 'PATCH') {
     const patch = {};
     if (body.name !== undefined) patch.name = String(body.name).trim().slice(0, 80);
-    if (Array.isArray(body.entry_ids)) patch.entry_ids = body.entry_ids.map(String);
+    if (Array.isArray(body.entry_ids)) patch.entry_ids = [...new Set(body.entry_ids.map(String))];
     if (Object.keys(patch).length) await updateDoc(reference, patch);
     return { ok: true };
   }
@@ -398,17 +753,22 @@ async function messagesRequest(path, method, body, user) {
     const target = await getDoc(doc(db, 'publicProfiles', targetId));
     if (!target.exists() || target.data().profilePublic !== true) throw new Error('That public profile is unavailable.');
     const blockedByMe = await getDoc(doc(db, 'users', user.uid, 'blocked', targetId));
-    if (blockedByMe.exists()) throw new Error('Messaging is unavailable for this reader.');
+    if (blockedByMe.exists()) throw new Error('Unblock this reader before starting a conversation.');
     const id = [user.uid, targetId].sort().join('_');
     const reference = doc(conversations, id);
-    await runTransaction(db, async transaction => {
-      const existing = await transaction.get(reference);
-      if (!existing.exists()) transaction.set(reference, {
-        participants: [user.uid, targetId].sort(),
-        createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
-        lastMessage: '', lastSenderId: '', lastReadAt: { [user.uid]: serverTimestamp() }
+    try {
+      await runTransaction(db, async transaction => {
+        const existing = await transaction.get(reference);
+        if (!existing.exists()) transaction.set(reference, {
+          participants: [user.uid, targetId].sort(),
+          createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
+          lastMessage: '', lastSenderId: '', lastReadAt: { [user.uid]: serverTimestamp() }
+        });
       });
-    });
+    } catch (error) {
+      if (error.code === 'permission-denied') throw new Error('Messaging is unavailable with this reader.');
+      throw error;
+    }
     return { conversation: { id, participants: [user.uid, targetId].sort(), otherProfile: { uid: targetId, ...target.data() } } };
   }
   if (!conversationId) return null;
@@ -429,17 +789,22 @@ async function messagesRequest(path, method, body, user) {
     const otherId = existing.data().participants.find(uid => uid !== user.uid);
     const senderBlock = doc(db, 'users', user.uid, 'blocked', otherId);
     const messageRef = doc(collection(reference, 'messages'));
-    await runTransaction(db, async transaction => {
-      const [current, blockedBySender] = await Promise.all([transaction.get(reference), transaction.get(senderBlock)]);
-      if (!current.exists() || !current.data().participants?.includes(user.uid)) throw new Error('Conversation not found.');
-      if (blockedBySender.exists()) throw new Error('Messaging is unavailable for this reader.');
-      const lastReadAt = current.data().lastReadAt || {};
-      transaction.set(messageRef, { senderId: user.uid, text, createdAt: serverTimestamp() });
-      transaction.update(reference, {
-        lastMessage: text.slice(0, 240), lastSenderId: user.uid,
-        updatedAt: serverTimestamp(), lastReadAt: { ...lastReadAt, [user.uid]: serverTimestamp() }
+    try {
+      await runTransaction(db, async transaction => {
+        const [current, blockedBySender] = await Promise.all([transaction.get(reference), transaction.get(senderBlock)]);
+        if (!current.exists() || !current.data().participants?.includes(user.uid)) throw new Error('Conversation not found.');
+        if (blockedBySender.exists()) throw new Error('You blocked this reader. Unblock them to send messages.');
+        const lastReadAt = current.data().lastReadAt || {};
+        transaction.set(messageRef, { senderId: user.uid, text, createdAt: serverTimestamp() });
+        transaction.update(reference, {
+          lastMessage: text.slice(0, 240), lastSenderId: user.uid,
+          updatedAt: serverTimestamp(), lastReadAt: { ...lastReadAt, [user.uid]: serverTimestamp() }
+        });
       });
-    });
+    } catch (error) {
+      if (error.code === 'permission-denied') throw new Error('Messaging is unavailable for this reader.');
+      throw error;
+    }
     return { ok: true, id: messageRef.id };
   }
   if (method === 'PATCH' && body.read === true) {
@@ -458,8 +823,17 @@ export function watchConversationMessages(conversationId, callback) {
 
 export function watchConversations(uid, callback) {
   const conversations = collection(db, 'conversations');
-  return onSnapshot(query(conversations, where('participants', 'array-contains', uid), limit(60)), snapshot => {
-    const items = snapshot.docs.map(cleanDoc).sort((a, b) => (b.updatedAt?.toMillis?.() || 0) - (a.updatedAt?.toMillis?.() || 0));
+  return onSnapshot(query(conversations, where('participants', 'array-contains', uid), limit(60)), async snapshot => {
+    const rawItems = snapshot.docs.map(cleanDoc).sort((a, b) => (b.updatedAt?.toMillis?.() || 0) - (a.updatedAt?.toMillis?.() || 0));
+    const items = await Promise.all(rawItems.map(async item => {
+      const otherId = item.participants?.find(p => p !== uid);
+      if (!otherId) return item;
+      const profile = await getDoc(doc(db, 'publicProfiles', otherId)).catch(() => null);
+      return {
+        ...item,
+        otherProfile: profile?.exists() ? { uid: profile.id, ...profile.data() } : { uid: otherId, username: 'Reader', displayName: 'Reader' }
+      };
+    }));
     callback(items, null);
   }, error => callback(null, error));
 }
@@ -468,22 +842,92 @@ function cleanDoc(snapshot) {
   return { id: snapshot.id, ...snapshot.data() };
 }
 
+async function computeSparkManhwaRatings() {
+  const profilesSnap = await getDocs(query(collection(db, 'publicProfiles'), where('libraryPublic', '==', true), limit(100)));
+  const titles = new Map();
+  let ratingCount = 0;
+  let ratingSum = 0;
+  await Promise.all(profilesSnap.docs.map(async profileDoc => {
+    const entriesSnap = await getDocs(query(collection(db, 'publicLibrary', profileDoc.id, 'entries'), where('media', '==', 'manhwa'), limit(250))).catch(() => null);
+    if (!entriesSnap) return;
+    for (const snap of entriesSnap.docs) {
+      const entry = snap.data();
+      const score = Number(entry.rating);
+      if (!Number.isFinite(score) || score < 0 || score > 10) continue;
+      const norm = normalizeTitleKey(entry.title);
+      const key = entry.external_id ? `ext-${clean(entry.external_id, 100)}` : `title-${norm}`;
+      if (!key || key === 'title-') continue;
+      const record = titles.get(key) || {
+        id: key, external_id: clean(entry.external_id, 100), title: clean(entry.title, 200),
+        cover: clean(entry.cover, 4000), genres: Array.isArray(entry.genres) ? entry.genres.slice(0, 20) : [],
+        sum: 0, count: 0
+      };
+      record.sum += score;
+      record.count += 1;
+      titles.set(key, record);
+      ratingSum += score;
+      ratingCount += 1;
+    }
+  }));
+  const priorMean = ratingCount ? ratingSum / ratingCount : 0;
+  const minimumVotes = ratingCount >= 25 ? 5 : Math.max(2, Math.ceil(ratingCount / 5) || 2);
+  const rankings = [...titles.values()].map(item => ({
+    id: item.id, external_id: item.external_id, title: item.title, cover: item.cover, genres: item.genres,
+    averageRating: item.sum / item.count, ratingCount: item.count,
+    weightedRating: (item.count / (item.count + minimumVotes)) * (item.sum / item.count) + (minimumVotes / (item.count + minimumVotes)) * priorMean
+  })).sort((a, b) => b.weightedRating - a.weightedRating || b.ratingCount - a.ratingCount).slice(0, 200);
+  return { rankings, priorMean, minimumVotes, source: 'public-library' };
+}
+
 async function platformRequest(path, method, body, user) {
   const url = new URL(path, window.location.href);
   const route = url.pathname;
+  const commentMatch = /^\/api\/community\/posts\/([^/]+)\/comments\/([^/]+)$/.exec(route);
+  if (commentMatch) {
+    const [, postId, commentId] = commentMatch;
+    const ref = doc(db, 'posts', postId, 'comments', commentId);
+    if (method === 'PATCH') {
+      await updateDoc(ref, { text: clean(body.text, 3000), spoiler: body.spoiler === true, updatedAt: new Date().toISOString() });
+      return { ok: true };
+    }
+    if (method === 'DELETE') {
+      await deleteDoc(ref);
+      return { ok: true };
+    }
+    return null;
+  }
+
   const postMatch = /^\/api\/community\/posts(?:\/([^/]+))?$/.exec(route);
   if (postMatch) {
     const postId = postMatch[1];
     const postsRef = collection(db, 'posts');
     if (!postId && method === 'GET') {
-      const snap = await getDocs(query(postsRef, limit(120)));
+      const category = url.searchParams.get('category') || 'all';
+      const sort = url.searchParams.get('sort') || 'newest';
+      let postsSnap;
+      if (category && category !== 'all') {
+        postsSnap = await getDocs(query(postsRef, where('category', '==', category), orderBy('createdAt', 'desc'), limit(120)))
+          .catch(() => getDocs(query(postsRef, where('category', '==', category), limit(120))));
+      } else {
+        postsSnap = await getDocs(query(postsRef, orderBy('createdAt', 'desc'), limit(120)))
+          .catch(() => getDocs(query(postsRef, limit(120))));
+      }
       const blocked = await getDocs(query(collection(db, 'users', user.uid, 'blocked'), limit(200)));
       const blockedIds = new Set(blocked.docs.map(item => item.id));
-      let posts = snap.docs.map(cleanDoc).filter(item => !blockedIds.has(item.authorId));
-      const category = url.searchParams.get('category');
+      let posts = postsSnap.docs.map(cleanDoc).filter(item => !blockedIds.has(item.authorId));
       if (category && category !== 'all') posts = posts.filter(item => item.category === category);
-      const sort = url.searchParams.get('sort') || 'newest';
-      posts.sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (sort === 'popular' ? (b.likeCount || 0) - (a.likeCount || 0) : String(b.createdAt || '').localeCompare(a.createdAt || '')));
+      const trendingScore = item => {
+        const ageHours = Math.max(0, (Date.now() - new Date(item.createdAt || Date.now()).getTime()) / 3600000);
+        const engagement = (Number(item.likeCount || 0) * 2) + (Number(item.commentCount || 0) * 3) - Number(item.dislikeCount || 0);
+        return engagement / Math.pow(ageHours + 2, 1.35);
+      };
+      posts.sort((a, b) => {
+        const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+        if (pinDiff) return pinDiff;
+        if (sort === 'popular') return (b.likeCount || 0) - (a.likeCount || 0) || String(b.createdAt || '').localeCompare(a.createdAt || '');
+        if (sort === 'trending') return trendingScore(b) - trendingScore(a) || String(b.createdAt || '').localeCompare(a.createdAt || '');
+        return String(b.createdAt || '').localeCompare(a.createdAt || '');
+      });
       return { posts };
     }
     if (!postId && method === 'POST') return callFunction('createPost', body);
@@ -506,6 +950,32 @@ async function platformRequest(path, method, body, user) {
 
   if (route === '/api/community/comment' && method === 'POST') return callFunction('createComment', body);
   if (route === '/api/community/report' && method === 'POST') return callFunction('reportContent', body);
+  if (route === '/api/metadata-report' && method === 'POST') {
+    try {
+      return await callFunction('reportContent', {
+        contentType: 'metadata',
+        contentId: clean(body.external_id || body.title, 128),
+        reason: 'incorrect-metadata',
+        detail: clean(`${body.issue || ''}: ${body.details || ''}`, 1000),
+        title: clean(body.title, 200),
+        sourceName: clean(body.source_name, 60)
+      });
+    } catch (error) {
+      if (!isFunctionsUnavailable(error)) throw error;
+      const created = await addDoc(collection(db, 'metadataReports'), {
+        reporterId: user.uid,
+        external_id: clean(body.external_id, 100),
+        source_name: clean(body.source_name, 60),
+        title: clean(body.title, 200),
+        media: clean(body.media, 20),
+        issue: clean(body.issue, 80),
+        details: clean(body.details, 2000),
+        status: 'pending',
+        createdAt: new Date().toISOString()
+      });
+      return { id: created.id };
+    }
+  }
   if (route === '/api/community/react' && method === 'POST') return callFunction('reactToPost', body);
   if (route === '/api/social/follow' && method === 'POST') return callFunction('followUser', body);
   if (route === '/api/social/block' && method === 'POST') return callFunction('blockUser', body);
@@ -541,11 +1011,12 @@ async function platformRequest(path, method, body, user) {
       return { profiles };
     }
     if (method === 'PATCH') {
-      const username = clean(body.username, 24);
-      if (!/^[\p{L}\p{N}_-]{3,24}$/u.test(username)) throw new Error('Choose a username with 3–24 letters, numbers, underscores, or hyphens.');
-      await callFunction('claimUsername', { username });
-      const { profile } = await callFunction('updatePublicProfile', body);
-      return { profile: { id: user.uid, ...profile, username, email: user.email || '' } };
+      try {
+        return await callFunction('saveProfile', body);
+      } catch (error) {
+        if (!isFunctionsUnavailable(error)) throw error;
+        return { profile: await reserveAndSaveProfileClient(user, body) };
+      }
     }
   }
 
@@ -582,7 +1053,14 @@ async function platformRequest(path, method, body, user) {
     const snap = await getDocs(query(collection(db, 'announcements'), limit(40)));
     return { announcements: snap.docs.map(cleanDoc).filter(item => item.active).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))) };
   }
-  if (route === '/api/community/manhwa-ratings' && method === 'GET') return callFunction('getManhwaRatings');
+  if (route === '/api/community/manhwa-ratings' && method === 'GET') {
+    try {
+      return await callFunction('getManhwaRatings');
+    } catch (error) {
+      if (!isFunctionsUnavailable(error)) throw error;
+      return await computeSparkManhwaRatings();
+    }
+  }
 
   const adminRoute = /^\/api\/admin(?:\/([^/]+))?$/.exec(route);
   if (adminRoute) {
@@ -631,20 +1109,27 @@ export async function api(url, options = {}) {
     requireFirebase();
     const method = (options.method || 'GET').toUpperCase();
     const body = parseBody(options);
-    const path = new URL(url, window.location.href).pathname;
+    const parsedUrl = new URL(url, window.location.href);
+    const path = parsedUrl.pathname;
 
     if (path === '/api/auth/signup' && method === 'POST') {
       const username = String(body.username || '').trim();
-      if (!/^[\p{L}\p{N}_-]{3,24}$/u.test(username)) throw new Error('Choose a username with 3–24 letters, numbers, underscores, or hyphens.');
+      const displayName = String(body.displayName || username).trim();
+      if (!USERNAME_REGEX.test(username) || RESERVED_NAMES.has(username.toLowerCase())) {
+        throw new Error('Choose a non-reserved username with 3–24 letters, numbers, underscores, or hyphens.');
+      }
+      if (displayName.length < 2 || displayName.length > 48 || RESERVED_NAMES.has(displayName.normalize('NFKC').toLowerCase())) {
+        throw new Error('Choose a non-reserved display name of 2–48 characters.');
+      }
       await setPersistence(auth, browserLocalPersistence);
       const credential = await createUserWithEmailAndPassword(auth, String(body.email || '').trim(), String(body.password || ''));
       try {
-        await updateProfile(credential.user, { displayName: String(body.displayName || username).slice(0, 48) });
+        await updateProfile(credential.user, { displayName: displayName.slice(0, 48) });
         try {
-          await callFunction('claimUsername', { username, displayName: body.displayName || username });
+          await callFunction('claimUsername', { username, displayName });
         } catch (error) {
-          if (error.code !== 'functions/not-found' && error.code !== 'functions/unavailable') throw error;
-          // Keep email/password registration usable on Spark before Functions are deployed.
+          if (!isFunctionsUnavailable(error)) throw error;
+          await reserveAndSaveProfileClient(credential.user, { username, displayName });
         }
         await ensureProfile(credential.user, username);
       } catch (error) {
@@ -668,13 +1153,15 @@ export async function api(url, options = {}) {
       return { ok: true };
     }
     if (path === '/api/search' && method === 'GET') {
-      return await searchAniList(new URL(url, window.location.href).searchParams.get('q') || '');
+      const q = parsedUrl.searchParams.get('q') || '';
+      const media = parsedUrl.searchParams.get('media') || 'all';
+      return await searchMetadata(q, { mediaFilter: media });
     }
     if (path === '/api/discover' && method === 'GET') {
-      const params = new URL(url, window.location.href).searchParams;
-      const media = params.get('media') === 'manhwa' ? 'manhwa' : 'anime';
-      const genres = params.getAll('genre').slice(0, 3);
-      return await discoverAniList(media, genres);
+      const media = parsedUrl.searchParams.get('media') === 'manhwa' ? 'manhwa' : 'anime';
+      const genres = parsedUrl.searchParams.getAll('genre').slice(0, 3);
+      const seedExternalId = parsedUrl.searchParams.get('seed') || '';
+      return await discoverCatalog(media, { genres, seedExternalId });
     }
 
     const { user } = await signedInProfile();
@@ -685,21 +1172,14 @@ export async function api(url, options = {}) {
     if (path === '/api/me' && method === 'PATCH') {
       const username = String(body.username || '').trim();
       if (!username) throw new Error('A username is required.');
-      const current = await ensureProfile(user);
       try {
         const updated = await callFunction('saveProfile', body);
         const profile = await ensureProfile(user);
         return { user: { ...profile, ...updated.profile, id: user.uid, email: user.email || '' } };
       } catch (error) {
-        if (error.code !== 'functions/not-found' && error.code !== 'functions/unavailable') throw error;
-        if (username !== current.username) throw new Error('Username changes need Cloud Functions deployment for secure uniqueness.');
-        const bio = String(body.bio || '').slice(0, 400);
-        const avatar = String(body.avatar || '').slice(0, 1000);
-        await updateDoc(profileRef(user), { bio, avatar });
-        return {
-          user: { ...current, username, bio, avatar },
-          warning: 'Your bio and profile image were saved. Username changes and public profile settings need Cloud Functions deployment.'
-        };
+        if (!isFunctionsUnavailable(error)) throw error;
+        const saved = await reserveAndSaveProfileClient(user, body);
+        return { user: saved };
       }
     }
     const platformResult = await platformRequest(url, method, body, user);
