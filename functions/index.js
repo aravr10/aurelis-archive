@@ -283,16 +283,25 @@ export const reportContent = onCall({ region: REGION }, async request => {
   const reason = clean(request.data?.reason, 40);
   const detail = clean(request.data?.detail, 1000);
   const postId = clean(request.data?.postId, 128);
-  if (!['post', 'comment', 'user'].includes(type) || !contentId || !['inappropriate', 'spam', 'harassment', 'impersonation', 'other'].includes(reason)) throw new HttpsError('invalid-argument', 'Choose a valid report reason.');
+  if (!['post', 'comment', 'message', 'user'].includes(type) || !contentId || !['inappropriate', 'spam', 'harassment', 'impersonation', 'other'].includes(reason)) throw new HttpsError('invalid-argument', 'Choose a valid report reason.');
   let target;
   if (type === 'post') target = await db.doc(`posts/${contentId}`).get();
   if (type === 'comment') {
     if (!postId) throw new HttpsError('invalid-argument', 'A comment report must include its discussion id.');
     target = await db.doc(`posts/${postId}/comments/${contentId}`).get();
   }
+  if (type === 'message') {
+    if (!postId) throw new HttpsError('invalid-argument', 'A message report must include its conversation id.');
+    const [conversation, message] = await Promise.all([
+      db.doc(`conversations/${postId}`).get(),
+      db.doc(`conversations/${postId}/messages/${contentId}`).get()
+    ]);
+    if (!conversation.exists || !conversation.get('participants')?.includes(user.uid) || !message.exists) throw new HttpsError('not-found', 'That message is unavailable.');
+    target = message;
+  }
   if (type === 'user') target = await publicRef(contentId).get();
   if (!target?.exists || (type === 'user' && contentId === user.uid)) throw new HttpsError('not-found', 'That content is unavailable.');
-  if (type !== 'user' && target.get('authorId') === user.uid) throw new HttpsError('failed-precondition', 'You cannot report your own content.');
+  if (type !== 'user' && (target.get('authorId') || target.get('senderId')) === user.uid) throw new HttpsError('failed-precondition', 'You cannot report your own content.');
   const pending = db.collection('reports').where('reporterId', '==', user.uid).where('status', '==', 'pending').limit(5);
   const ref = db.collection('reports').doc();
   await db.runTransaction(async tx => {
@@ -354,6 +363,49 @@ export const blockUser = onCall({ region: REGION }, async request => {
     });
   }
   return { blocked: !exists.exists };
+});
+
+export const getManhwaRatings = onCall({ region: REGION, timeoutSeconds: 120 }, async request => {
+  await requireUser(request);
+  const cacheRef = db.doc('platform/manhwaRatings');
+  const cached = await cacheRef.get();
+  if (cached.exists && Number(cached.get('expiresAt') || 0) > Date.now()) return { rankings: cached.get('rankings') || [], priorMean: cached.get('priorMean') || 0 };
+
+  const titles = new Map();
+  let cursor = null;
+  let ratingCount = 0;
+  let ratingSum = 0;
+  while (true) {
+    let pageQuery = db.collectionGroup('entries').where('media', '==', 'manhwa').limit(500);
+    if (cursor) pageQuery = pageQuery.startAfter(cursor);
+    const page = await pageQuery.get();
+    if (page.empty) break;
+    for (const snapshot of page.docs) {
+      const entry = snapshot.data();
+      const score = Number(entry.rating);
+      if (!Number.isFinite(score) || score < 0 || score > 10) continue;
+      const normalized = clean(entry.title, 200).normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+      const key = entry.external_id ? `anilist-${clean(entry.external_id, 100)}` : `title-${normalized}`;
+      if (!key || key === 'title-') continue;
+      const record = titles.get(key) || { id: key, title: clean(entry.title, 200), cover: clean(entry.cover, 4000), genres: Array.isArray(entry.genres) ? entry.genres.slice(0, 20) : [], sum: 0, count: 0 };
+      record.sum += score;
+      record.count += 1;
+      titles.set(key, record);
+      ratingSum += score;
+      ratingCount += 1;
+    }
+    cursor = page.docs.at(-1);
+    if (page.size < 500) break;
+  }
+  const priorMean = ratingCount ? ratingSum / ratingCount : 0;
+  const minimumVotes = 5;
+  const rankings = [...titles.values()].map(item => ({
+    id: item.id, title: item.title, cover: item.cover, genres: item.genres,
+    averageRating: item.sum / item.count, ratingCount: item.count,
+    weightedRating: (item.count / (item.count + minimumVotes)) * (item.sum / item.count) + (minimumVotes / (item.count + minimumVotes)) * priorMean
+  })).sort((a, b) => b.weightedRating - a.weightedRating || b.ratingCount - a.ratingCount).slice(0, 200);
+  await cacheRef.set({ rankings, priorMean, expiresAt: Date.now() + 15 * 60 * 1000, updatedAt: now() });
+  return { rankings, priorMean };
 });
 
 export const adminCommand = onCall({ region: REGION, timeoutSeconds: 60 }, async request => {
@@ -478,6 +530,9 @@ export const adminCommand = onCall({ region: REGION, timeoutSeconds: 60 }, async
         } else if (data.contentType === 'comment' && data.postId) {
           const item = await db.doc(`posts/${data.postId}/comments/${data.contentId}`).get();
           if (item.exists) content = { id: item.id, ...item.data() };
+        } else if (data.contentType === 'message' && data.postId) {
+          const item = await db.doc(`conversations/${data.postId}/messages/${data.contentId}`).get();
+          if (item.exists) content = { id: item.id, ...item.data() };
         } else if (data.contentType === 'user') {
           const item = await publicRef(data.contentId).get();
           if (item.exists) content = { uid: item.id, username: item.get('username'), displayName: item.get('displayName'), bio: item.get('bio') };
@@ -497,6 +552,9 @@ export const adminCommand = onCall({ region: REGION, timeoutSeconds: 60 }, async
         if (payload.remove === true && data.contentType === 'comment' && data.postId) {
           await db.doc(`posts/${data.postId}/comments/${data.contentId}`).delete();
           await db.doc(`posts/${data.postId}`).update({ commentCount: FieldValue.increment(-1) }).catch(() => {});
+        }
+        if (payload.remove === true && data.contentType === 'message' && data.postId) {
+          await db.doc(`conversations/${data.postId}/messages/${data.contentId}`).delete();
         }
         await reportRef.update({ status: 'resolved', reviewedAt: now(), reviewedBy: admin.uid, resolution: clean(payload.resolution, 300) });
         return await finish({ id: target, status: 'resolved', removed: payload.remove === true });

@@ -135,13 +135,13 @@ async function load() {
     catch { state.notifications = []; }
   }
   restoreRoute(false);
-  if (['community', 'discover', 'profile', 'notifications', 'admin'].includes(state.view)) {
+  if (['community', 'messages', 'discover', 'profile', 'notifications', 'admin'].includes(state.view)) {
     try { state.platformError = ''; await loadPlatformView(state.view, state); }
     catch (error) { state.platformError = error.message; }
   }
   render()
 }
-const pageViews = new Set(['dashboard', 'library', 'anime', 'manhwa', 'current', 'completed', 'planning', 'favorites', 'collections', 'statistics', 'community', 'discover', 'profile', 'notifications', 'admin']);
+const pageViews = new Set(['dashboard', 'library', 'anime', 'manhwa', 'current', 'completed', 'planning', 'favorites', 'collections', 'statistics', 'community', 'messages', 'discover', 'profile', 'notifications', 'admin']);
 function restoreRoute(shouldRender = true) {
   const [route, routeId] = decodeURIComponent(location.hash.slice(1)).split('/');
   if (route === 'title' && routeId) {
@@ -181,7 +181,7 @@ function syncRoute() {
 }
 window.addEventListener('hashchange', async () => {
   restoreRoute(false);
-  if (state.user && ['community', 'discover', 'profile', 'notifications', 'admin'].includes(state.view)) {
+  if (state.user && ['community', 'messages', 'discover', 'profile', 'notifications', 'admin'].includes(state.view)) {
     try { state.platformError = ''; await loadPlatformView(state.view, state); } catch (error) { state.platformError = error.message; toast(error.message); }
   }
   if (state.user) render();
@@ -753,7 +753,7 @@ function render() {
   $('#notification-count').textContent = unreadNotifications;
   $('#notification-count').classList.toggle('hidden', unreadNotifications === 0);
 
-  const labels = { dashboard: 'Overview', library: 'My library', anime: 'Anime', manhwa: 'Manhwa', current: 'In progress', completed: 'Completed', planning: 'Plan to Watch / Read', surprise: 'Surprise me', favorites: 'Favorites', collections: 'Collections', statistics: 'Statistics', community: 'Community', discover: 'Discover', notifications: 'Notifications', profile: 'My profile', admin: 'Admin center', detail: state.detail?.title || 'Title' };
+  const labels = { dashboard: 'Overview', library: 'My library', anime: 'Anime', manhwa: 'Manhwa', current: 'In progress', completed: 'Completed', planning: 'Plan to Watch / Read', surprise: 'Surprise me', favorites: 'Favorites', collections: 'Collections', statistics: 'Statistics', community: 'Community', messages: 'Messages', discover: 'Discover', notifications: 'Notifications', profile: 'My profile', admin: 'Admin center', detail: state.detail?.title || 'Title' };
 
   $('#view-label').textContent = labels[state.view] || 'Collections';
   $$('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
@@ -761,7 +761,7 @@ function render() {
   $('#global-search').value = state.query;
   $('#admin-nav').classList.toggle('hidden', !state.user.admin && String(state.user.email || '').toLowerCase() !== 'aravraina09@gmail.com');
 
-  const isPlatform = ['community', 'discover', 'profile', 'notifications', 'admin'].includes(state.view);
+  const isPlatform = ['community', 'messages', 'discover', 'profile', 'notifications', 'admin'].includes(state.view);
   const out = isPlatform ? platformView(state) : state.view === 'dashboard' ? dashboard() : state.view === 'statistics' ? statistics() : state.view === 'surprise' ? surpriseView() : state.view === 'collections' ? state.collection ? collectionDetail(state.collection) : collectionsView() : state.view === 'detail' ? detailView(state.detail) : libraryView();
 
   const content = $('#content');

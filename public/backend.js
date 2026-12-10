@@ -43,6 +43,8 @@ const {
   getDoc,
   getDocs,
   getFirestore,
+  onSnapshot,
+  serverTimestamp,
   query,
   setDoc,
   updateDoc,
@@ -372,6 +374,96 @@ async function collectionsRequest(path, method, body, user) {
   return null;
 }
 
+async function messagesRequest(path, method, body, user) {
+  const url = new URL(path, window.location.href);
+  const route = url.pathname;
+  const match = /^\/api\/messages\/conversations(?:\/([^/]+))?$/.exec(route);
+  if (!match) return null;
+  const conversationId = match[1];
+  const conversations = collection(db, 'conversations');
+  if (!conversationId && method === 'GET') {
+    const snapshot = await getDocs(query(conversations, where('participants', 'array-contains', user.uid), limit(60)));
+    const items = await Promise.all(snapshot.docs.map(async item => {
+      const conversation = cleanDoc(item);
+      const otherId = conversation.participants.find(uid => uid !== user.uid);
+      const profile = await getDoc(doc(db, 'publicProfiles', otherId)).catch(() => null);
+      return { ...conversation, otherProfile: profile?.exists() ? { uid: profile.id, ...profile.data() } : { uid: otherId, username: 'Reader', displayName: 'Reader' } };
+    }));
+    items.sort((a, b) => (b.updatedAt?.toMillis?.() || 0) - (a.updatedAt?.toMillis?.() || 0));
+    return { conversations: items };
+  }
+  if (!conversationId && method === 'POST') {
+    const targetId = String(body.targetId || '').trim();
+    if (!targetId || targetId === user.uid) throw new Error('Choose another reader to message.');
+    const target = await getDoc(doc(db, 'publicProfiles', targetId));
+    if (!target.exists() || target.data().profilePublic !== true) throw new Error('That public profile is unavailable.');
+    const blockedByMe = await getDoc(doc(db, 'users', user.uid, 'blocked', targetId));
+    if (blockedByMe.exists()) throw new Error('Messaging is unavailable for this reader.');
+    const id = [user.uid, targetId].sort().join('_');
+    const reference = doc(conversations, id);
+    await runTransaction(db, async transaction => {
+      const existing = await transaction.get(reference);
+      if (!existing.exists()) transaction.set(reference, {
+        participants: [user.uid, targetId].sort(),
+        createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
+        lastMessage: '', lastSenderId: '', lastReadAt: { [user.uid]: serverTimestamp() }
+      });
+    });
+    return { conversation: { id, participants: [user.uid, targetId].sort(), otherProfile: { uid: targetId, ...target.data() } } };
+  }
+  if (!conversationId) return null;
+  const reference = doc(conversations, conversationId);
+  const existing = await getDoc(reference);
+  if (!existing.exists() || !existing.data().participants?.includes(user.uid)) throw new Error('Conversation not found.');
+  if (method === 'GET') {
+    const otherId = existing.data().participants.find(uid => uid !== user.uid);
+    const [profileResult, messages] = await Promise.all([
+      getDoc(doc(db, 'publicProfiles', otherId)).catch(() => null),
+      getDocs(query(collection(reference, 'messages'), orderBy('createdAt', 'asc'), limit(200)))
+    ]);
+    return { conversation: { id: existing.id, ...existing.data(), otherProfile: profileResult?.exists() ? { uid: profileResult.id, ...profileResult.data() } : { uid: otherId, username: 'Reader', displayName: 'Reader' } }, messages: messages.docs.map(cleanDoc) };
+  }
+  if (method === 'POST') {
+    const text = String(body.text || '').trim();
+    if (!text || text.length > 4000) throw new Error('Write a message of 1–4,000 characters.');
+    const otherId = existing.data().participants.find(uid => uid !== user.uid);
+    const senderBlock = doc(db, 'users', user.uid, 'blocked', otherId);
+    const messageRef = doc(collection(reference, 'messages'));
+    await runTransaction(db, async transaction => {
+      const [current, blockedBySender] = await Promise.all([transaction.get(reference), transaction.get(senderBlock)]);
+      if (!current.exists() || !current.data().participants?.includes(user.uid)) throw new Error('Conversation not found.');
+      if (blockedBySender.exists()) throw new Error('Messaging is unavailable for this reader.');
+      const lastReadAt = current.data().lastReadAt || {};
+      transaction.set(messageRef, { senderId: user.uid, text, createdAt: serverTimestamp() });
+      transaction.update(reference, {
+        lastMessage: text.slice(0, 240), lastSenderId: user.uid,
+        updatedAt: serverTimestamp(), lastReadAt: { ...lastReadAt, [user.uid]: serverTimestamp() }
+      });
+    });
+    return { ok: true, id: messageRef.id };
+  }
+  if (method === 'PATCH' && body.read === true) {
+    await updateDoc(reference, { [`lastReadAt.${user.uid}`]: serverTimestamp() });
+    return { ok: true };
+  }
+  return null;
+}
+
+export function watchConversationMessages(conversationId, callback) {
+  const messages = collection(db, 'conversations', conversationId, 'messages');
+  return onSnapshot(query(messages, orderBy('createdAt', 'asc'), limit(200)), snapshot => {
+    callback(snapshot.docs.map(cleanDoc), null);
+  }, error => callback(null, error));
+}
+
+export function watchConversations(uid, callback) {
+  const conversations = collection(db, 'conversations');
+  return onSnapshot(query(conversations, where('participants', 'array-contains', uid), limit(60)), snapshot => {
+    const items = snapshot.docs.map(cleanDoc).sort((a, b) => (b.updatedAt?.toMillis?.() || 0) - (a.updatedAt?.toMillis?.() || 0));
+    callback(items, null);
+  }, error => callback(null, error));
+}
+
 function cleanDoc(snapshot) {
   return { id: snapshot.id, ...snapshot.data() };
 }
@@ -490,6 +582,7 @@ async function platformRequest(path, method, body, user) {
     const snap = await getDocs(query(collection(db, 'announcements'), limit(40)));
     return { announcements: snap.docs.map(cleanDoc).filter(item => item.active).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))) };
   }
+  if (route === '/api/community/manhwa-ratings' && method === 'GET') return callFunction('getManhwaRatings');
 
   const adminRoute = /^\/api\/admin(?:\/([^/]+))?$/.exec(route);
   if (adminRoute) {
@@ -611,6 +704,8 @@ export async function api(url, options = {}) {
     }
     const platformResult = await platformRequest(url, method, body, user);
     if (platformResult) return platformResult;
+    const messagesResult = await messagesRequest(url, method, body, user);
+    if (messagesResult) return messagesResult;
     const libraryResult = await libraryRequest(path, method, body, user);
     if (libraryResult) return libraryResult;
     const collectionResult = await collectionsRequest(path, method, body, user);
