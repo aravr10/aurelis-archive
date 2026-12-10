@@ -27,17 +27,19 @@ export async function loadPlatformView(view, state) {
       const counts = ranked.flatMap(item => item.genres || []).reduce((all, genre) => { all[genre] = (all[genre] || 0) + 1; return all; }, {});
       return Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 2).map(([genre]) => genre);
     };
-    const [people, follow, activity, anime, manhwa] = await Promise.all([
+    const results = await Promise.allSettled([
       api(`/api/profiles?q=${encodeURIComponent(state.discoverQuery || '')}`),
       api(`/api/social/following?uid=${encodeURIComponent(state.user.id)}`),
       api('/api/social/activity'),
       api(`/api/discover?media=anime${preferredGenres('anime').map(genre => `&genre=${encodeURIComponent(genre)}`).join('')}`),
       api(`/api/discover?media=manhwa${preferredGenres('manhwa').map(genre => `&genre=${encodeURIComponent(genre)}`).join('')}`)
     ]);
-    state.platform.profiles = people.profiles;
-    state.platform.followingIds = new Set(follow.profiles.map(item => item.uid || item.id));
-    state.platform.activity = activity.activity;
-    state.platform.recommendations = { anime, manhwa };
+    const [people, follow, activity, anime, manhwa] = results.map(result => result.status === 'fulfilled' ? result.value : null);
+    state.platform.profiles = people?.profiles || [];
+    state.platform.followingIds = new Set((follow?.profiles || []).map(item => item.uid || item.id));
+    state.platform.activity = activity?.activity || [];
+    state.platform.recommendations = { anime: anime || null, manhwa: manhwa || null };
+    state.platform.discoverErrors = results.map((result, index) => result.status === 'rejected' ? index : -1).filter(index => index >= 0);
   } else if (view === 'profile') {
     const id = state.profileId || state.user.id;
     const result = await api(`/api/profiles/${encodeURIComponent(id)}`);
@@ -86,10 +88,10 @@ function discoverView(state) {
   const activity = state.platform?.activity || [];
   const recommendations = state.platform?.recommendations || {};
   const libraryIds = new Set(state.entries.map(item => item.external_id).filter(Boolean));
-  const titleShelf = (heading, note, items) => `<section class="shelf-section discover-shelf"><div class="section-row"><div><h2>${heading}</h2><p>${note}</p></div></div><div class="discover-title-grid">${(items || []).map(item => `<article class="discover-title-card">${safeImageUrl(item.cover) ? `<img src="${esc(safeImageUrl(item.cover))}" alt="Cover for ${esc(item.title)}" loading="lazy">` : '<div class="public-title-placeholder">A</div>'}<div><span>${esc((item.genres || []).slice(0, 2).join(' · ') || (item.media === 'anime' ? 'Anime' : 'Manhwa'))}${item.year ? ` · ${item.year}` : ''}</span><h3>${esc(item.title)}</h3>${item.external_rating != null ? `<strong>External AniList score ${Number(item.external_rating).toFixed(1)} / 10</strong>` : ''}<button class="btn btn-subtle" data-add-discover="${esc(item.external_id)}" ${libraryIds.has(String(item.external_id)) ? 'disabled' : ''}>${libraryIds.has(String(item.external_id)) ? 'In your library' : '＋ Add to library'}</button></div></article>`).join('') || '<p class="empty-note">Recommendations will appear when AniList is available.</p>'}</div></section>`;
+  const titleShelf = (heading, note, items) => `<section class="shelf-section discover-shelf"><div class="section-row"><div><h2>${heading}</h2><p>${note}</p></div></div><div class="discover-title-grid">${(items || []).map(item => `<article class="discover-title-card">${safeImageUrl(item.cover) ? `<img src="${esc(safeImageUrl(item.cover))}" alt="Cover for ${esc(item.title)}" loading="lazy">` : '<div class="public-title-placeholder">A</div>'}<div><span>${esc((item.genres || []).slice(0, 2).join(' · ') || (item.media === 'anime' ? 'Anime' : 'Manhwa'))}${item.year ? ` · ${item.year}` : ''}</span><h3>${esc(item.title)}</h3>${item.external_rating != null ? `<strong>External AniList score ${Number(item.external_rating).toFixed(1)} / 10</strong>` : ''}<button class="btn btn-subtle" data-add-discover="${esc(item.external_id)}" ${libraryIds.has(String(item.external_id)) ? 'disabled' : ''}>${libraryIds.has(String(item.external_id)) ? 'In your library' : '＋ Add to library'}</button></div></article>`).join('') || `<p class="empty-note">${state.platform?.discoverErrors?.includes(3) && heading.startsWith('Anime') || state.platform?.discoverErrors?.includes(4) && heading.startsWith('Manhwa') ? 'AniList recommendations could not load. Check your connection and try Discover again.' : 'Add some titles to build a personal recommendation profile.'}</p>`}</div></section>`;
   const titles = Object.fromEntries(['anime', 'manhwa'].map(media => {
     const results = recommendations[media] || {};
-    return [media, [...new Map([...(results.matched || []), ...(results.trending || []), ...(results.popular || [])].map(item => [String(item.external_id), item])).values()]];
+    return [media, results ? [...new Map([...(results.matched || []), ...(results.trending || []), ...(results.popular || [])].map(item => [String(item.external_id), item])).values()] : []];
   }));
   return `<section class="platform-heading"><div><p class="eyebrow">YOUR NEXT CHAPTER</p><h1>Discover</h1><p>Trending, popular, and genre-matched stories from AniList, alongside readers from Aurelis.</p></div></section>${titleShelf('Anime for you', 'Based on the genres and favorites in your archive. Scores shown are external AniList scores.', titles.anime)}${titleShelf('Manhwa for you', 'Explore popular and genre-matched manga and manhwa.', titles.manhwa)}<form id="discover-form" class="discover-search"><input name="query" value="${esc(state.discoverQuery || '')}" placeholder="Search by username, name, or bio"><button class="btn btn-primary">Search readers</button></form><div class="platform-columns"><section><div class="section-row"><div><h2>Readers to follow</h2><p>Public profiles from the Aurelis community.</p></div></div><div class="people-list">${people.map(person => personCard(person, state)).join('') || '<p class="empty-note">No readers matched. Try another search.</p>'}</div></section><aside class="activity-panel"><h2>From your circle</h2><p>Recent public activity from readers you follow.</p>${activity.map(item => `<article class="activity-item"><span>${item.type === 'post' ? '✦' : '↗'}</span><div><strong>${esc(item.username || 'Reader')}</strong><p>${item.type === 'post' ? 'started a discussion' : 'updated their archive'}</p><small>${dateLabel(item.createdAt)}</small></div></article>`).join('') || '<p class="empty-note">Follow a reader and their public activity will appear here.</p>'}</aside></div>`;
 }
