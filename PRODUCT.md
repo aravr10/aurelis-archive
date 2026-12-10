@@ -31,7 +31,7 @@ Users add series from external metadata or manually, update progress, rate and r
 - Private notes and private library settings must not leak into public profile projections.
 - Community and profile visibility are user-controlled. Administrative authority must be enforced by trusted backend code.
 - The mascot expression sheet provided by the user is a confirmed brand asset.
-- Some new capabilities in the request (messaging, storage uploads, platform-wide recommendations and rankings) are not implemented yet; do not imply availability until verified.
+- Messaging, profile and cover uploads, discovery recommendations, and community manhwa ratings are implemented in the client and Firebase rules/functions. Cloud Functions and Storage still need to be deployed in the Firebase project before those hosted actions are available to other users.
 
 ## Brand Commitments
 

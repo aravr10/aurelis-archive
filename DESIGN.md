@@ -20,4 +20,4 @@ Aurelis Archive is for readers who balance personal anime/manhwa tracking with f
 The shared visual tokens and layout patterns live in `public/style.css`; app shell and view composition live in `public/index.html`, `public/app.js`, and `public/platform.js`. The original mascot expression sheet is retained at `public/mascot-expression-sheet.png`, with expression crops in `public/mascots/`.
 
 ## Current limits
-Recommendations and platform-wide ratings require genuine platform data. Cloud Functions remain un-deployed while the Firebase project is on Spark, and user-to-user messaging and Firebase Storage uploads are not represented as working features in this build.
+Recommendations, messaging, uploads, and platform-wide ratings use real AniList and opt-in public-library data. The hosted app still needs the documented Firebase rules, Storage, and Cloud Functions deployment before community writes, reports, and uploads become available to other users on Pages.

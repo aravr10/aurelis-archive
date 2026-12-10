@@ -32,6 +32,7 @@ The administrator role is a Firebase Auth custom claim set only by the Admin SDK
 - The public directory reads `publicProfiles/{uid}` documents, which intentionally omit email addresses.
 - Public library copies live under `publicLibrary/{uid}` and are generated from a safe field allowlist. Personal notes are never copied there.
 - Posts, comments, reactions, announcements, reports, and activity are stored in separate Firestore collections. Callable Functions handle rate-limited writes and moderation actions.
+- Messages use participant-only conversation documents with real-time listeners, per-user read markers, block enforcement, and report handling. The Discover view includes AniList recommendations plus a weighted community manhwa rating section sourced only from users who made their libraries public.
 - [`firestore.rules`](firestore.rules) denies client writes to privileged records and restricts private user data to its owner. Deploy these rules before enabling the community UI for other users.
 
 ## GitHub Pages
