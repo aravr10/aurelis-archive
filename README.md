@@ -2,6 +2,12 @@
 
 Aurelis Archive is a personal anime and manhwa library with a dark, artwork-led interface. Firebase Authentication and Cloud Firestore keep accounts and libraries in sync. AniList provides searchable title metadata.
 
+## Open the app
+
+<a href="https://aravr10.github.io/aurelis-archive/"><strong>Launch Aurelis Archive →</strong></a>
+
+The `github.com/aravr10/aurelis-archive` address is the source repository, so GitHub displays this README there. The link above opens the deployed website.
+
 ## Firebase project
 
 The web app is configured for the Firebase project `aurelis-archive`. Firestore is in Toronto (`northamerica-northeast2`); Email/Password and Google sign-in are enabled. The public web app configuration lives in [`public/firebase-config.js`](public/firebase-config.js). Firebase web API keys identify the project and are expected in a browser app. Never commit service-account files, Admin SDK credentials, or other private keys.
