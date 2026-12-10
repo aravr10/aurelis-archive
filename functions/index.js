@@ -16,6 +16,8 @@ const clean = (value, max = 2000) => String(value ?? '').trim().slice(0, max);
 const userRef = uid => db.doc(`users/${uid}`);
 const publicRef = uid => db.doc(`publicProfiles/${uid}`);
 const usernameRef = name => db.doc(`usernames/${name.toLowerCase()}`);
+const displayNameRef = name => db.doc(`displayNames/${name.normalize('NFKC').toLowerCase()}`);
+const RESERVED_NAMES = new Set(['admin', 'administrator', 'aurelis', 'moderator', 'support', 'system', 'root', 'help', 'anonymous']);
 
 async function requireUser(request) {
   if (!request.auth?.uid) throw new HttpsError('unauthenticated', 'Sign in to continue.');
@@ -87,22 +89,33 @@ export const claimUsername = onCall({ region: REGION }, async request => {
   const name = clean(request.data?.username, 24);
   const displayName = clean(request.data?.displayName, 48) || name;
   if (!USERNAME.test(name)) throw new HttpsError('invalid-argument', 'Use 3–24 letters, numbers, underscores, or hyphens.');
+  const displayKey = displayName.normalize('NFKC').toLowerCase();
+  if (displayName.length < 2 || /[\u0000-\u001f]/.test(displayName) || RESERVED_NAMES.has(displayKey)) throw new HttpsError('invalid-argument', 'Choose a different display name.');
   const key = name.toLowerCase();
   const desiredRef = usernameRef(key);
+  const desiredDisplayRef = displayNameRef(displayName);
   const profile = user.ref;
   const publicProfile = publicRef(user.uid);
 
   await db.runTransaction(async tx => {
-    const [reserved, oldProfile] = await Promise.all([tx.get(desiredRef), tx.get(profile)]);
+    const [reserved, reservedDisplay, oldProfile] = await Promise.all([tx.get(desiredRef), tx.get(desiredDisplayRef), tx.get(profile)]);
     if (reserved.exists && reserved.get('uid') !== user.uid) throw new HttpsError('already-exists', 'That username is already taken.');
+    if (reservedDisplay.exists && reservedDisplay.get('uid') !== user.uid) throw new HttpsError('already-exists', 'That display name is already taken.');
     const oldKey = oldProfile.get('usernameKey');
+    const oldDisplayKey = oldProfile.get('displayNameKey');
     if (oldKey && oldKey !== key) {
       const oldRef = usernameRef(oldKey);
       const oldReservation = await tx.get(oldRef);
       if (oldReservation.get('uid') === user.uid) tx.delete(oldRef);
     }
+    if (oldDisplayKey && oldDisplayKey !== displayKey) {
+      const oldRef = displayNameRef(oldDisplayKey);
+      const oldReservation = await tx.get(oldRef);
+      if (oldReservation.get('uid') === user.uid) tx.delete(oldRef);
+    }
     tx.set(desiredRef, { uid: user.uid, createdAt: FieldValue.serverTimestamp() });
-    tx.set(profile, { username: name, usernameKey: key, email: user.token.email || '', displayName }, { merge: true });
+    tx.set(desiredDisplayRef, { uid: user.uid, createdAt: FieldValue.serverTimestamp() });
+    tx.set(profile, { username: name, usernameKey: key, displayName, displayNameKey: displayKey, email: user.token.email || '' }, { merge: true });
     tx.set(publicProfile, { uid: user.uid, username: name, displayName, avatar: oldProfile.get('avatar') || '', bio: oldProfile.get('bio') || '', profilePublic: oldProfile.get('profilePublic') !== false, libraryPublic: oldProfile.get('libraryPublic') === true, showActivity: oldProfile.get('showActivity') !== false, updatedAt: now() }, { merge: true });
   });
   return { username: name };
@@ -125,6 +138,52 @@ export const updatePublicProfile = onCall({ region: REGION }, async request => {
   await publicRef(user.uid).set({ uid: user.uid, username: user.data.username || 'Reader', ...values }, { merge: true });
   await syncPublicLibrary(user.uid, libraryPublic);
   return { profile: values };
+});
+
+export const saveProfile = onCall({ region: REGION }, async request => {
+  const user = await requireUser(request);
+  const input = request.data || {};
+  const username = clean(input.username, 24);
+  const displayName = clean(input.displayName, 48);
+  if (!USERNAME.test(username)) throw new HttpsError('invalid-argument', 'Choose a valid username (3–24 letters, numbers, underscores, or hyphens).');
+  if (displayName.length < 2 || /[\u0000-\u001f]/.test(displayName)) throw new HttpsError('invalid-argument', 'Display name must contain 2–48 readable characters.');
+  const usernameKey = username.toLowerCase();
+  const displayNameKey = displayName.normalize('NFKC').toLowerCase();
+  if (RESERVED_NAMES.has(usernameKey) || RESERVED_NAMES.has(displayNameKey)) throw new HttpsError('invalid-argument', 'That name is reserved. Choose another.');
+  const values = {
+    displayName, bio: clean(input.bio, 500), avatar: clean(input.avatar, 1500),
+    banner: clean(input.banner, 2000), favoriteAnime: clean(input.favoriteAnime, 100),
+    favoriteManhwa: clean(input.favoriteManhwa, 100), profilePublic: input.profilePublic !== false,
+    libraryPublic: input.libraryPublic === true, showActivity: input.showActivity !== false, updatedAt: now()
+  };
+  for (const [media, title] of [['anime', values.favoriteAnime], ['manhwa', values.favoriteManhwa]]) {
+    if (!title) continue;
+    const favorite = await db.collection(`users/${user.uid}/entries`).where('media', '==', media).where('title', '==', title).limit(1).get();
+    if (favorite.empty) throw new HttpsError('failed-precondition', `Favorite ${media} must be selected from your library.`);
+  }
+  const nameRef = usernameRef(usernameKey);
+  const displayRef = displayNameRef(displayNameKey);
+  await db.runTransaction(async tx => {
+    const [nameReservation, displayReservation, oldProfile] = await Promise.all([tx.get(nameRef), tx.get(displayRef), tx.get(user.ref)]);
+    if (nameReservation.exists && nameReservation.get('uid') !== user.uid) throw new HttpsError('already-exists', 'That username is already taken.');
+    if (displayReservation.exists && displayReservation.get('uid') !== user.uid) throw new HttpsError('already-exists', 'That display name is already taken.');
+    const oldName = oldProfile.get('usernameKey');
+    const oldDisplay = oldProfile.get('displayNameKey');
+    if (oldName && oldName !== usernameKey) {
+      const ref = usernameRef(oldName); const reservation = await tx.get(ref);
+      if (reservation.get('uid') === user.uid) tx.delete(ref);
+    }
+    if (oldDisplay && oldDisplay !== displayNameKey) {
+      const ref = displayNameRef(oldDisplay); const reservation = await tx.get(ref);
+      if (reservation.get('uid') === user.uid) tx.delete(ref);
+    }
+    tx.set(nameRef, { uid: user.uid, createdAt: FieldValue.serverTimestamp() });
+    tx.set(displayRef, { uid: user.uid, createdAt: FieldValue.serverTimestamp() });
+    tx.set(user.ref, { username, usernameKey, displayName, displayNameKey, email: user.token.email || '', ...values }, { merge: true });
+    tx.set(publicRef(user.uid), { uid: user.uid, username, ...values }, { merge: true });
+  });
+  await syncPublicLibrary(user.uid, values.libraryPublic);
+  return { profile: { id: user.uid, username, email: user.token.email || '', ...values } };
 });
 
 export const followUser = onCall({ region: REGION }, async request => {
@@ -344,12 +403,26 @@ export const adminCommand = onCall({ region: REGION, timeoutSeconds: 60 }, async
         if (status !== 'active') await auth.revokeRefreshTokens(found.uid);
         return await finish({ uid: found.uid, status });
       }
+      case 'setAdmin': {
+        const found = await findUser(target);
+        if (found.uid === admin.uid && payload.grant === false) throw new HttpsError('failed-precondition', 'You cannot remove your own administrator access.');
+        const currentClaims = found.customClaims || {};
+        const claims = { ...currentClaims };
+        if (payload.grant === true) claims.admin = true;
+        else delete claims.admin;
+        await auth.setCustomUserClaims(found.uid, claims);
+        await auth.revokeRefreshTokens(found.uid);
+        await userRef(found.uid).set({ role: payload.grant === true ? 'admin' : 'user', roleUpdatedAt: now(), roleUpdatedBy: admin.uid }, { merge: true });
+        return await finish({ uid: found.uid, admin: payload.grant === true, refreshRequired: true });
+      }
       case 'deleteUser': {
         const found = await findUser(target);
         if (found.uid === admin.uid) throw new HttpsError('failed-precondition', 'The admin command console cannot delete its signed-in administrator.');
         const profile = await userRef(found.uid).get();
         const key = profile.get('usernameKey');
+        const displayKey = profile.get('displayNameKey');
         if (key) await usernameRef(key).delete().catch(() => {});
+        if (displayKey) await displayNameRef(displayKey).delete().catch(() => {});
         await publicRef(found.uid).delete().catch(() => {});
         const userDoc = userRef(found.uid);
         await db.recursiveDelete(userDoc);
@@ -480,6 +553,18 @@ export const initializeAdministrator = onCall({ region: REGION }, async request 
   if (!uid || email !== ADMIN_EMAIL || request.auth.token.email_verified !== true) {
     throw new HttpsError('permission-denied', `Sign in to the verified ${ADMIN_EMAIL} account to initialize the administrator role.`);
   }
+  let pageToken;
+  do {
+    const page = await auth.listUsers(1000, pageToken);
+    for (const account of page.users) {
+      if (account.uid === uid || account.customClaims?.admin !== true) continue;
+      const claims = { ...(account.customClaims || {}) };
+      delete claims.admin;
+      await auth.setCustomUserClaims(account.uid, claims);
+      await auth.revokeRefreshTokens(account.uid);
+    }
+    pageToken = page.pageToken;
+  } while (pageToken);
   const current = await auth.getUser(uid);
   await auth.setCustomUserClaims(uid, { ...(current.customClaims || {}), admin: true });
   await userRef(uid).set({ role: 'admin', roleGrantedAt: now() }, { merge: true });

@@ -62,7 +62,7 @@ const ENTRY_FIELDS = [
   'title', 'media', 'status', 'cover', 'description', 'alt_titles', 'year',
   'creator', 'genres', 'tags', 'rating', 'progress', 'total', 'started',
   'completed', 'notes', 'notes_spoiler', 'review', 'review_spoiler',
-  'favorite', 'external_id'
+  'favorite', 'external_id', 'reading_url'
 ];
 
 function requireFirebase() {
@@ -180,24 +180,49 @@ function normalizeEntry(input) {
   }
   if ('progress' in entry) entry.progress = Math.max(0, Number(entry.progress) || 0);
   if ('total' in entry) entry.total = entry.total === '' ? null : (Number(entry.total) || null);
+  const nextProgress = entry.progress;
+  const nextTotal = entry.total;
+  if (nextProgress != null && (!Number.isFinite(nextProgress) || nextProgress < 0)) throw new Error('Progress must be zero or higher.');
+  if (nextTotal != null && (!Number.isFinite(nextTotal) || nextTotal < 0)) throw new Error('Total episodes or chapters must be zero or higher.');
+  if (nextProgress != null && nextTotal != null && nextProgress > nextTotal) {
+    const unit = entry.media === 'manhwa' ? 'chapters' : 'episodes';
+    throw new Error(`Read or watched ${unit} cannot exceed the known total (${nextTotal}).`);
+  }
   if ('year' in entry) entry.year = entry.year === '' || entry.year == null ? null : Number(entry.year);
   if ('title' in entry) entry.title = String(entry.title || '').trim().slice(0, 200);
+  if ('reading_url' in entry) {
+    const readingUrl = String(entry.reading_url || '').trim();
+    if (readingUrl) {
+      try { if (!['http:', 'https:'].includes(new URL(readingUrl).protocol)) throw new Error(); }
+      catch { throw new Error('Enter a valid reading link starting with http:// or https://.'); }
+    }
+    entry.reading_url = readingUrl;
+  }
   return entry;
 }
 
 async function searchAniList(search) {
   if (!search) return { results: [] };
+  const normalizedSearch = search.trim().toLocaleLowerCase();
+  const cacheKey = `aurelis:metadata:v1:${normalizedSearch}`;
+  try {
+    const cached = sessionStorage.getItem(cacheKey);
+    if (cached) {
+      const record = JSON.parse(cached);
+      if (Date.now() - record.savedAt < 30 * 60 * 1000) return record.value;
+    }
+  } catch { /* Session caching is an optimization; always keep search usable. */ }
   const response = await fetch('https://graphql.anilist.co', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({
-      query: `query ($search:String) { Page(perPage:12) { media(search:$search, sort:SEARCH_MATCH) { id title { romaji english native } description(asHtml:false) startDate { year } genres coverImage { extraLarge large } studios(isMain:true) { nodes { name } } staff(perPage:4,sort:RELEVANCE) { edges { role node { name { full } } } } chapters episodes format } } }`,
+      query: `query ($search:String) { Page(perPage:25) { media(search:$search, sort:SEARCH_MATCH) { id siteUrl title { romaji english native } description(asHtml:false) startDate { year } endDate { year } status genres averageScore popularity coverImage { extraLarge large } studios(isMain:true) { nodes { name } } staff(perPage:10,sort:RELEVANCE) { edges { role node { name { full } } } } chapters episodes format } } }`,
       variables: { search }
     })
   });
   if (!response.ok) throw new Error('AniList search is unavailable. You can add the title manually.');
   const payload = await response.json();
-  return {
+  const value = {
     results: (payload.data?.Page?.media || []).map(item => ({
       id: item.id,
       title: item.title?.english || item.title?.romaji || item.title?.native || 'Untitled',
@@ -205,13 +230,40 @@ async function searchAniList(search) {
       media: ['MANGA', 'ONE_SHOT', 'NOVEL'].includes(item.format) ? 'manhwa' : 'anime',
       description: (item.description || '').replace(/<[^>]*>/g, ' '),
       year: item.startDate?.year || null,
+      release_status: item.status || '',
       cover: item.coverImage?.extraLarge || item.coverImage?.large || '',
       genres: item.genres || [],
-      creator: item.studios?.nodes?.map(studio => studio.name).join(', ') || item.staff?.edges?.slice(0, 2).map(edge => edge.node.name.full).join(', ') || '',
+      creator: item.studios?.nodes?.map(studio => studio.name).join(', ') || item.staff?.edges?.filter(edge => /story|art|author|artist|writer/i.test(edge.role)).slice(0, 3).map(edge => edge.node.name.full).join(', ') || item.staff?.edges?.slice(0, 2).map(edge => edge.node.name.full).join(', ') || '',
       total: item.episodes || item.chapters || null,
-      external_id: String(item.id)
+      external_id: String(item.id),
+      external_rating: item.averageScore == null ? null : item.averageScore / 10,
+      source_url: item.siteUrl || ''
     }))
   };
+  try { sessionStorage.setItem(cacheKey, JSON.stringify({ savedAt: Date.now(), value })); } catch { /* Full storage must not prevent displaying results. */ }
+  return value;
+}
+
+async function discoverAniList(media, genres = []) {
+  const type = media === 'manhwa' ? 'MANGA' : 'ANIME';
+  const genreKey = genres.slice(0, 3).sort().join(',');
+  const key = `aurelis:discover:v1:${type}:${genreKey}`;
+  try {
+    const cached = sessionStorage.getItem(key);
+    if (cached) {
+      const record = JSON.parse(cached);
+      if (Date.now() - record.savedAt < 60 * 60 * 1000) return record.value;
+    }
+  } catch { /* Cache availability must not block discovery. */ }
+  const query = `query ($type: MediaType!, $genres: [String]) { trending: Page(page: 1, perPage: 8) { media(type: $type, sort: TRENDING_DESC) { id siteUrl title { romaji english native } description(asHtml: false) startDate { year } genres coverImage { extraLarge large } averageScore chapters episodes format } } popular: Page(page: 1, perPage: 8) { media(type: $type, sort: POPULARITY_DESC) { id siteUrl title { romaji english native } description(asHtml: false) startDate { year } genres coverImage { extraLarge large } averageScore chapters episodes format } } matched: Page(page: 1, perPage: 8) { media(type: $type, genre_in: $genres, sort: SCORE_DESC) { id siteUrl title { romaji english native } description(asHtml: false) startDate { year } genres coverImage { extraLarge large } averageScore chapters episodes format } } }`;
+  const response = await fetch('https://graphql.anilist.co', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ query, variables: { type, genres: genreKey ? genreKey.split(',') : null } }) });
+  if (!response.ok) throw new Error('Recommendations are temporarily unavailable. Try again in a moment.');
+  const payload = await response.json();
+  const mapMedia = item => ({ id: item.id, external_id: String(item.id), source_url: item.siteUrl || '', title: item.title?.english || item.title?.romaji || item.title?.native || 'Untitled', alt_titles: [item.title?.romaji, item.title?.native].filter(Boolean), media: type === 'MANGA' ? 'manhwa' : 'anime', description: (item.description || '').replace(/<[^>]*>/g, ' '), year: item.startDate?.year || null, cover: item.coverImage?.extraLarge || item.coverImage?.large || '', genres: item.genres || [], total: item.episodes || item.chapters || null, external_rating: item.averageScore == null ? null : item.averageScore / 10 });
+  const results = payload.data || {};
+  const value = { trending: (results.trending?.media || []).map(mapMedia), popular: (results.popular?.media || []).map(mapMedia), matched: (results.matched?.media || []).map(mapMedia) };
+  try { sessionStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), value })); } catch { /* Ignore unavailable session storage. */ }
+  return value;
 }
 
 async function libraryRequest(path, method, body, user) {
@@ -232,7 +284,7 @@ async function libraryRequest(path, method, body, user) {
       media: 'anime', status: 'planning', cover: '', description: '', alt_titles: [],
       year: null, creator: '', genres: [], tags: [], rating: null, progress: 0,
       total: null, started: '', completed: '', notes: '', notes_spoiler: false,
-      review: '', review_spoiler: false, favorite: false, external_id: '',
+      review: '', review_spoiler: false, favorite: false, external_id: '', reading_url: '',
       ...normalizeEntry(body)
     };
     if (!entry.title) throw new Error('A title is required.');
@@ -265,6 +317,11 @@ async function libraryRequest(path, method, body, user) {
   if (method === 'PATCH') {
     const patch = normalizeEntry(body);
     if (!Object.keys(patch).length) return { entry: { id: existing.id, ...existing.data() } };
+    const merged = { ...existing.data(), ...patch };
+    if (merged.progress < 0 || (merged.total != null && merged.total < 0)) throw new Error('Progress and totals must be zero or higher.');
+    if (merged.total != null && merged.progress > merged.total) {
+      throw new Error(`${merged.media === 'manhwa' ? 'Read chapters' : 'Watched episodes'} cannot exceed the known total (${merged.total}).`);
+    }
     if (patch.title) {
       patch.normalized = patch.title.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
       const duplicate = await getDocs(query(entriesRef, where('normalized', '==', patch.normalized)));
@@ -520,6 +577,12 @@ export async function api(url, options = {}) {
     if (path === '/api/search' && method === 'GET') {
       return await searchAniList(new URL(url, window.location.href).searchParams.get('q') || '');
     }
+    if (path === '/api/discover' && method === 'GET') {
+      const params = new URL(url, window.location.href).searchParams;
+      const media = params.get('media') === 'manhwa' ? 'manhwa' : 'anime';
+      const genres = params.getAll('genre').slice(0, 3);
+      return await discoverAniList(media, genres);
+    }
 
     const { user } = await signedInProfile();
     if (path === '/api/me' && method === 'GET') {
@@ -530,13 +593,13 @@ export async function api(url, options = {}) {
       const username = String(body.username || '').trim();
       if (!username) throw new Error('A username is required.');
       const current = await ensureProfile(user);
-      if (username !== current.username) await callFunction('claimUsername', { username, displayName: body.displayName || username });
       try {
-        const updated = await callFunction('updatePublicProfile', body);
+        const updated = await callFunction('saveProfile', body);
         const profile = await ensureProfile(user);
-        return { user: { ...profile, ...updated.profile, id: user.uid, email: user.email || '', username } };
+        return { user: { ...profile, ...updated.profile, id: user.uid, email: user.email || '' } };
       } catch (error) {
         if (error.code !== 'functions/not-found' && error.code !== 'functions/unavailable') throw error;
+        if (username !== current.username) throw new Error('Username changes need Cloud Functions deployment for secure uniqueness.');
         const bio = String(body.bio || '').slice(0, 400);
         const avatar = String(body.avatar || '').slice(0, 1000);
         await updateDoc(profileRef(user), { bio, avatar });

@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT 
 CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, title TEXT NOT NULL, normalized TEXT NOT NULL, media TEXT NOT NULL DEFAULT 'anime', status TEXT NOT NULL DEFAULT 'planning', cover TEXT DEFAULT '', description TEXT DEFAULT '', alt_titles TEXT DEFAULT '[]', year INTEGER, creator TEXT DEFAULT '', genres TEXT DEFAULT '[]', tags TEXT DEFAULT '[]', rating REAL, progress INTEGER DEFAULT 0, total INTEGER, started TEXT DEFAULT '', completed TEXT DEFAULT '', notes TEXT DEFAULT '', notes_spoiler INTEGER DEFAULT 0, review TEXT DEFAULT '', review_spoiler INTEGER DEFAULT 0, favorite INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, external_id TEXT, UNIQUE(user_id, normalized));
 CREATE TABLE IF NOT EXISTS collections(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS collection_entries(collection_id INTEGER REFERENCES collections(id) ON DELETE CASCADE, entry_id INTEGER REFERENCES entries(id) ON DELETE CASCADE, position INTEGER DEFAULT 0, PRIMARY KEY(collection_id, entry_id));`);
+try { db.exec("ALTER TABLE entries ADD COLUMN reading_url TEXT DEFAULT ''"); } catch (error) { if (!String(error.message).includes('duplicate column')) throw error; }
 const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
 const norm = s => String(s || '').normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const json = (res, status, value) => {
@@ -42,7 +43,7 @@ function safeUser(id) {
 function rowEntry(r) {
   return { ...r, alt_titles: JSON.parse(r.alt_titles || '[]'), genres: JSON.parse(r.genres || '[]'), tags: JSON.parse(r.tags || '[]'), favorite: !!r.favorite, notes_spoiler: !!r.notes_spoiler, review_spoiler: !!r.review_spoiler };
 }
-const fields = ['title', 'media', 'status', 'cover', 'description', 'alt_titles', 'year', 'creator', 'genres', 'tags', 'rating', 'progress', 'total', 'started', 'completed', 'notes', 'notes_spoiler', 'review', 'review_spoiler', 'favorite', 'external_id'];
+const fields = ['title', 'media', 'status', 'cover', 'description', 'alt_titles', 'year', 'creator', 'genres', 'tags', 'rating', 'progress', 'total', 'started', 'completed', 'notes', 'notes_spoiler', 'review', 'review_spoiler', 'favorite', 'external_id', 'reading_url'];
 function entryData(data) {
   const o = {};
   for (const f of fields) if (f in data) o[f] = data[f];
@@ -54,7 +55,14 @@ function entryData(data) {
   }
   if ('progress' in o) o.progress = Math.max(0, Number(o.progress) || 0);
   if ('total' in o) o.total = o.total === '' ? null : (Number(o.total) || null);
+  if ('progress' in o && o.progress < 0) throw new Error('Progress must be zero or higher.');
+  if ('total' in o && o.total != null && o.total < 0) throw new Error('Total episodes or chapters must be zero or higher.');
+  if (o.progress != null && o.total != null && o.progress > o.total) throw new Error(`Progress cannot exceed the known total (${o.total}).`);
   if ('title' in o) o.title = String(o.title).trim().slice(0, 200);
+  if ('reading_url' in o && o.reading_url) {
+    try { if (!['http:', 'https:'].includes(new URL(o.reading_url).protocol)) throw new Error(); }
+    catch { throw new Error('Enter a valid reading link starting with http:// or https://.'); }
+  }
   if ('normalized' in o) delete o.normalized;
   return o;
 }

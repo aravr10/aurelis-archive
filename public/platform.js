@@ -22,12 +22,22 @@ export async function loadPlatformView(view, state) {
     state.platform.posts = feed.posts;
     state.platform.announcements = announcements.announcements;
   } else if (view === 'discover') {
-    const people = await api(`/api/profiles?q=${encodeURIComponent(state.discoverQuery || '')}`);
+    const preferredGenres = media => {
+      const ranked = state.entries.filter(item => item.media === media && (Number(item.rating) >= 7 || item.favorite || item.status === 'completed'));
+      const counts = ranked.flatMap(item => item.genres || []).reduce((all, genre) => { all[genre] = (all[genre] || 0) + 1; return all; }, {});
+      return Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 2).map(([genre]) => genre);
+    };
+    const [people, follow, activity, anime, manhwa] = await Promise.all([
+      api(`/api/profiles?q=${encodeURIComponent(state.discoverQuery || '')}`),
+      api(`/api/social/following?uid=${encodeURIComponent(state.user.id)}`),
+      api('/api/social/activity'),
+      api(`/api/discover?media=anime${preferredGenres('anime').map(genre => `&genre=${encodeURIComponent(genre)}`).join('')}`),
+      api(`/api/discover?media=manhwa${preferredGenres('manhwa').map(genre => `&genre=${encodeURIComponent(genre)}`).join('')}`)
+    ]);
     state.platform.profiles = people.profiles;
-    const follow = await api(`/api/social/following?uid=${encodeURIComponent(state.user.id)}`);
     state.platform.followingIds = new Set(follow.profiles.map(item => item.uid || item.id));
-    const activity = await api('/api/social/activity');
     state.platform.activity = activity.activity;
+    state.platform.recommendations = { anime, manhwa };
   } else if (view === 'profile') {
     const id = state.profileId || state.user.id;
     const result = await api(`/api/profiles/${encodeURIComponent(id)}`);
@@ -74,7 +84,14 @@ function communityView(state) {
 function discoverView(state) {
   const people = state.platform?.profiles || [];
   const activity = state.platform?.activity || [];
-  return `<section class="platform-heading"><div><p class="eyebrow">FIND YOUR PEOPLE</p><h1>Discover</h1><p>Meet readers, follow their activity, and find your next conversation.</p></div></section><form id="discover-form" class="discover-search"><input name="query" value="${esc(state.discoverQuery || '')}" placeholder="Search by username, name, or bio"><button class="btn btn-primary">Search readers</button></form><div class="platform-columns"><section><div class="section-row"><div><h2>Readers to follow</h2><p>Public profiles from the Aurelis community.</p></div></div><div class="people-list">${people.map(person => personCard(person, state)).join('') || '<p class="empty-note">No readers matched. Try another search.</p>'}</div></section><aside class="activity-panel"><h2>From your circle</h2><p>Recent public activity from readers you follow.</p>${activity.map(item => `<article class="activity-item"><span>${item.type === 'post' ? '✦' : '↗'}</span><div><strong>${esc(item.username || 'Reader')}</strong><p>${item.type === 'post' ? 'started a discussion' : 'updated their archive'}</p><small>${dateLabel(item.createdAt)}</small></div></article>`).join('') || '<p class="empty-note">Follow a reader and their public activity will appear here.</p>'}</aside></div>`;
+  const recommendations = state.platform?.recommendations || {};
+  const libraryIds = new Set(state.entries.map(item => item.external_id).filter(Boolean));
+  const titleShelf = (heading, note, items) => `<section class="shelf-section discover-shelf"><div class="section-row"><div><h2>${heading}</h2><p>${note}</p></div></div><div class="discover-title-grid">${(items || []).map(item => `<article class="discover-title-card">${safeImageUrl(item.cover) ? `<img src="${esc(safeImageUrl(item.cover))}" alt="Cover for ${esc(item.title)}" loading="lazy">` : '<div class="public-title-placeholder">A</div>'}<div><span>${esc((item.genres || []).slice(0, 2).join(' · ') || (item.media === 'anime' ? 'Anime' : 'Manhwa'))}${item.year ? ` · ${item.year}` : ''}</span><h3>${esc(item.title)}</h3>${item.external_rating != null ? `<strong>External AniList score ${Number(item.external_rating).toFixed(1)} / 10</strong>` : ''}<button class="btn btn-subtle" data-add-discover="${esc(item.external_id)}" ${libraryIds.has(String(item.external_id)) ? 'disabled' : ''}>${libraryIds.has(String(item.external_id)) ? 'In your library' : '＋ Add to library'}</button></div></article>`).join('') || '<p class="empty-note">Recommendations will appear when AniList is available.</p>'}</div></section>`;
+  const titles = Object.fromEntries(['anime', 'manhwa'].map(media => {
+    const results = recommendations[media] || {};
+    return [media, [...new Map([...(results.matched || []), ...(results.trending || []), ...(results.popular || [])].map(item => [String(item.external_id), item])).values()]];
+  }));
+  return `<section class="platform-heading"><div><p class="eyebrow">YOUR NEXT CHAPTER</p><h1>Discover</h1><p>Trending, popular, and genre-matched stories from AniList, alongside readers from Aurelis.</p></div></section>${titleShelf('Anime for you', 'Based on the genres and favorites in your archive. Scores shown are external AniList scores.', titles.anime)}${titleShelf('Manhwa for you', 'Explore popular and genre-matched manga and manhwa.', titles.manhwa)}<form id="discover-form" class="discover-search"><input name="query" value="${esc(state.discoverQuery || '')}" placeholder="Search by username, name, or bio"><button class="btn btn-primary">Search readers</button></form><div class="platform-columns"><section><div class="section-row"><div><h2>Readers to follow</h2><p>Public profiles from the Aurelis community.</p></div></div><div class="people-list">${people.map(person => personCard(person, state)).join('') || '<p class="empty-note">No readers matched. Try another search.</p>'}</div></section><aside class="activity-panel"><h2>From your circle</h2><p>Recent public activity from readers you follow.</p>${activity.map(item => `<article class="activity-item"><span>${item.type === 'post' ? '✦' : '↗'}</span><div><strong>${esc(item.username || 'Reader')}</strong><p>${item.type === 'post' ? 'started a discussion' : 'updated their archive'}</p><small>${dateLabel(item.createdAt)}</small></div></article>`).join('') || '<p class="empty-note">Follow a reader and their public activity will appear here.</p>'}</aside></div>`;
 }
 
 function profileView(state) {
@@ -107,6 +124,7 @@ function adminView(state) {
 }
 
 export function platformView(state) {
+  if (state.platformError) return `<div class="library-empty"><div class="empty-mark">!</div><h2>This page could not load</h2><p>${esc(state.platformError)}</p><button class="btn btn-primary" data-retry-platform>Try again</button></div>`;
   switch (state.view) {
     case 'community': return communityView(state);
     case 'discover': return discoverView(state);
@@ -206,11 +224,11 @@ export async function handlePlatformSubmit(event, state, refresh, toast) {
     const [command, ...args] = line.split(/\s+/); const target = args.join(' '); const output = document.querySelector('#console-output');
     if (command === 'clear') { output.innerHTML = ''; input.value = ''; return true; }
     if (command === 'help') { output.insertAdjacentHTML('beforeend', '<p>help · stats · users [query] · user &lt;name&gt; · suspend &lt;name&gt; · ban &lt;name&gt; · unban &lt;name&gt; · deleteuser &lt;name&gt; · posts · post &lt;id&gt; · deletepost &lt;id&gt; · deletecomment &lt;postId/commentId&gt; · lockpost &lt;id&gt; · pinpost &lt;id&gt; · reports · report &lt;id&gt; · dismissreport &lt;id&gt; · resolve &lt;id&gt; [remove] · announcement &lt;text&gt; · clear</p>'); input.value = ''; return true; }
-    const commands = { stats: ['overview', ''], users: ['users', target], user: ['user', target], suspend: ['setAccountStatus', target, { status: 'suspended' }], ban: ['setAccountStatus', target, { status: 'banned' }], unban: ['setAccountStatus', target, { status: 'active' }], deleteuser: ['deleteUser', target], posts: ['posts', ''], post: ['post', args[0] || ''], deletepost: ['deletePost', target], deletecomment: ['deleteComment', target], lockpost: ['moderatePost', target, { mode: 'lock' }], unlockpost: ['moderatePost', target, { mode: 'unlock' }], pinpost: ['moderatePost', target, { mode: 'pin' }], unpinpost: ['moderatePost', target, { mode: 'unpin' }], reports: ['reports', ''], report: ['report', args[0] || ''], dismissreport: ['dismissReport', target], resolve: ['resolveReport', args[0] || '', { remove: args.includes('remove'), resolution: args.includes('remove') ? 'Removed during review' : 'Reviewed and retained' }], announcement: ['announcement', '', { message: target }] };
+    const commands = { stats: ['overview', ''], users: ['users', target], user: ['user', target], suspend: ['setAccountStatus', target, { status: 'suspended' }], ban: ['setAccountStatus', target, { status: 'banned' }], unban: ['setAccountStatus', target, { status: 'active' }], grantadmin: ['setAdmin', target, { grant: true }], revokeadmin: ['setAdmin', target, { grant: false }], deleteuser: ['deleteUser', target], posts: ['posts', ''], post: ['post', args[0] || ''], deletepost: ['deletePost', target], deletecomment: ['deleteComment', target], lockpost: ['moderatePost', target, { mode: 'lock' }], unlockpost: ['moderatePost', target, { mode: 'unlock' }], pinpost: ['moderatePost', target, { mode: 'pin' }], unpinpost: ['moderatePost', target, { mode: 'unpin' }], reports: ['reports', ''], report: ['report', args[0] || ''], dismissreport: ['dismissReport', target], resolve: ['resolveReport', args[0] || '', { remove: args.includes('remove'), resolution: args.includes('remove') ? 'Removed during review' : 'Reviewed and retained' }], announcement: ['announcement', '', { message: target }] };
     const item = commands[command];
     if (!item) { output.insertAdjacentHTML('beforeend', `<p class="console-error">Unknown command “${esc(command)}”. Type help.</p>`); input.value = ''; return true; }
-    if (!target && ['user', 'suspend', 'ban', 'unban', 'deleteuser', 'post', 'deletepost', 'deletecomment', 'lockpost', 'unlockpost', 'pinpost', 'unpinpost', 'report', 'dismissreport', 'resolve'].includes(command)) { output.insertAdjacentHTML('beforeend', `<p class="console-error">${esc(command)} needs an argument.</p>`); input.value = ''; return true; }
-    const destructive = ['suspend', 'ban', 'unban', 'deleteuser', 'deletepost', 'deletecomment', 'lockpost', 'unlockpost', 'pinpost', 'unpinpost', 'dismissreport', 'resolve'].includes(command);
+    if (!target && ['user', 'suspend', 'ban', 'unban', 'grantadmin', 'revokeadmin', 'deleteuser', 'post', 'deletepost', 'deletecomment', 'lockpost', 'unlockpost', 'pinpost', 'unpinpost', 'report', 'dismissreport', 'resolve'].includes(command)) { output.insertAdjacentHTML('beforeend', `<p class="console-error">${esc(command)} needs an argument.</p>`); input.value = ''; return true; }
+    const destructive = ['suspend', 'ban', 'unban', 'grantadmin', 'revokeadmin', 'deleteuser', 'deletepost', 'deletecomment', 'lockpost', 'unlockpost', 'pinpost', 'unpinpost', 'dismissreport', 'resolve'].includes(command);
     if (destructive && !confirm(`Confirm admin command: ${line}?`)) { input.value = ''; return true; }
     output.insertAdjacentHTML('beforeend', `<p><span>›</span> ${esc(line)}</p>`);
     try { const result = await api('/api/admin', { method: 'POST', body: JSON.stringify({ action: item[0], target: item[1], payload: item[2] || {} }) }); renderPostResults(output, result); }

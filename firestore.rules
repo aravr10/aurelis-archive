@@ -22,7 +22,7 @@ service cloud.firestore {
 
     function profileValid() {
       return request.resource.data.keys().hasOnly([
-        'username', 'usernameKey', 'displayName', 'email', 'bio', 'avatar', 'banner',
+        'username', 'usernameKey', 'displayName', 'displayNameKey', 'email', 'bio', 'avatar', 'banner',
         'favoriteAnime', 'favoriteManhwa', 'profilePublic', 'libraryPublic', 'showActivity',
         'created_at', 'updatedAt', 'accountStatus', 'role'
       ])
@@ -45,7 +45,7 @@ service cloud.firestore {
         'title', 'normalized', 'media', 'status', 'cover', 'description', 'alt_titles',
         'year', 'creator', 'genres', 'tags', 'rating', 'progress', 'total', 'started',
         'completed', 'notes', 'notes_spoiler', 'review', 'review_spoiler', 'favorite',
-        'external_id', 'created_at', 'updated_at'
+        'external_id', 'reading_url', 'created_at', 'updated_at'
       ])
       && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
       && data.normalized is string && data.normalized.size() <= 200
@@ -61,12 +61,15 @@ service cloud.firestore {
       && (data.rating == null || (data.rating is number && data.rating >= 0 && data.rating <= 10))
       && data.progress is number && data.progress >= 0 && data.progress <= 1000000
       && (data.total == null || (data.total is number && data.total >= 0 && data.total <= 1000000))
+      && (data.total == null || data.progress <= data.total)
       && data.started is string && data.started.size() <= 10
       && data.completed is string && data.completed.size() <= 10
       && data.notes is string && data.notes.size() <= 12000
       && data.review is string && data.review.size() <= 12000
       && data.notes_spoiler is bool && data.review_spoiler is bool && data.favorite is bool
-      && data.external_id is string && data.external_id.size() <= 100;
+      && data.external_id is string && data.external_id.size() <= 100
+      && (!('reading_url' in data) || (data.reading_url is string && data.reading_url.size() <= 2000));
+
     }
 
     match /users/{uid} {
@@ -125,6 +128,11 @@ service cloud.firestore {
     }
 
     match /usernames/{usernameKey} {
+      allow get: if active();
+      allow list, write: if false;
+    }
+
+    match /displayNames/{displayNameKey} {
       allow get: if active();
       allow list, write: if false;
     }
